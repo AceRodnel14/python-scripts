@@ -27,7 +27,9 @@ import argparse
 import asyncio
 import os
 import re
+import shutil
 import signal
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -54,6 +56,7 @@ from textual.widgets import (
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ENV_FILE = SCRIPT_DIR / ".env"
 DEFAULT_PROFILE_DIR = Path.home() / ".mediadownloader-chrome-profile"
+DEFAULT_URL = "https://instagram.com"
 
 LOGIN_RE = re.compile(r"/(accounts/login|challenge|login)\b", re.IGNORECASE)
 RESERVED_PATHS = frozenset(
@@ -120,6 +123,39 @@ class UrlDetection:
     kind: str  # home | stories | highlight | reels | profile | invalid
     candidates: tuple[str, ...]
     message: str
+
+
+def resolve_effective_url(url: str) -> str:
+    """Return the trimmed URL or DEFAULT_URL when the input is blank."""
+    raw = (url or "").strip()
+    return raw if raw else DEFAULT_URL
+
+
+def copy_text_to_system_clipboard(text: str) -> bool:
+    """Best-effort copy to a Linux system clipboard utility if installed."""
+    candidates: tuple[list[str], ...] = (
+        ["wl-copy"],
+        ["xclip", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    )
+    for cmd in candidates:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=text,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
 
 
 def detect_url_actions(url: str) -> UrlDetection:
@@ -309,6 +345,17 @@ class IgAutoApp(App[int]):
         height: 1fr;
         width: 1fr;
     }
+    .pane-header {
+        height: auto;
+        padding: 0 1;
+        margin-bottom: 1;
+        align: right middle;
+    }
+    .copy-btn {
+        min-width: 18;
+        height: 1;
+        border: none;
+    }
     #log-pane {
         margin-right: 1;
     }
@@ -345,7 +392,9 @@ class IgAutoApp(App[int]):
             or os.environ.get("URL", "").strip()
             or self.env_values.get("URL", "").strip()
         )
-        self.current_detection = detect_url_actions(self.initial_url)
+        self.current_detection = detect_url_actions(
+            resolve_effective_url(self.initial_url)
+        )
         self.selected_action_key: str | None = (
             self.current_detection.candidates[0]
             if self.current_detection.candidates
@@ -356,6 +405,7 @@ class IgAutoApp(App[int]):
         self.active_verbose: bool = False
         self.run_started_at: float = 0.0
         self.log_offset: int = 0
+        self.log_text_chunks: list[str] = []
         self.last_summary_text: str = ""
         self.exit_code: int = 0
 
@@ -382,7 +432,7 @@ class IgAutoApp(App[int]):
             yield Label("Instagram URL", classes="section-title")
             yield Input(
                 value=self.initial_url,
-                placeholder="https://www.instagram.com/<user>/  (or /reels/, /stories/, /stories/highlights/<id>/)",
+                placeholder=DEFAULT_URL,
                 id="url-input",
             )
             yield Static(self.current_detection.message, id="detection-msg")
@@ -429,10 +479,22 @@ class IgAutoApp(App[int]):
                 yield Button("Quit (q)", variant="default", id="run-quit-btn")
             with Horizontal(id="panes"):
                 with Vertical(id="log-pane", classes="pane-box"):
+                    with Horizontal(classes="pane-header"):
+                        yield Button(
+                            "Copy Log to Clipboard",
+                            id="copy-log-btn",
+                            classes="copy-btn",
+                        )
                     yield RichLog(
                         id="log-stream", highlight=False, markup=False, wrap=True
                     )
                 with Vertical(id="summary-pane", classes="pane-box"):
+                    with Horizontal(classes="pane-header"):
+                        yield Button(
+                            "Copy Summary to Clipboard",
+                            id="copy-summary-btn",
+                            classes="copy-btn",
+                        )
                     with VerticalScroll(id="summary-scroll"):
                         yield Static("Waiting for summary...", id="summary-content")
 
@@ -440,13 +502,22 @@ class IgAutoApp(App[int]):
 
     def on_mount(self) -> None:
         self._refresh_detection(self.initial_url)
+        self.query_one("#url-input", Input).focus()
         self.set_interval(0.5, self._poll_run)
 
     def _refresh_detection(self, url: str) -> None:
-        det = detect_url_actions(url)
+        raw = (url or "").strip()
+        effective_url = resolve_effective_url(raw)
+        det = detect_url_actions(effective_url)
         self.current_detection = det
         msg_widget = self.query_one("#detection-msg", Static)
-        msg_widget.update(det.message)
+        if not raw:
+            msg_widget.update(
+                f"Default URL ({DEFAULT_URL}) — will download available stories "
+                "(ig_stories_auto.py). Paste any Instagram URL to override."
+            )
+        else:
+            msg_widget.update(det.message)
         msg_widget.set_class(det.kind == "invalid", "error")
 
         action_group = self.query_one("#action-group", Vertical)
@@ -476,6 +547,17 @@ class IgAutoApp(App[int]):
         if event.radio_set.id == "action-set" and event.pressed.id:
             self.selected_action_key = event.pressed.id.removeprefix("act-")
 
+    def _copy_pane_text(self, label: str, text: str) -> None:
+        if not text.strip():
+            self.notify(
+                f"No {label} content to copy yet.", severity="warning", timeout=3
+            )
+            return
+        self.copy_to_clipboard(text)
+        copy_text_to_system_clipboard(text)
+        line_count = len(text.splitlines())
+        self.notify(f"Copied {label} to clipboard ({line_count} lines).", timeout=3)
+
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         btn_id = event.button.id
         if btn_id == "start-btn":
@@ -484,14 +566,19 @@ class IgAutoApp(App[int]):
             await self.action_stop_run()
         elif btn_id == "new-run-btn":
             self.action_new_run()
+        elif btn_id == "copy-log-btn":
+            self._copy_pane_text("log", "".join(self.log_text_chunks))
+        elif btn_id == "copy-summary-btn":
+            self._copy_pane_text("summary", self.last_summary_text)
         elif btn_id in ("quit-btn", "run-quit-btn"):
             await self.action_quit_app()
 
     async def _start_selected_run(self) -> None:
         if self.proc is not None and self.proc.returncode is None:
             return
-        url = self.query_one("#url-input", Input).value.strip()
-        self._refresh_detection(url)
+        raw_url = self.query_one("#url-input", Input).value
+        url = resolve_effective_url(raw_url)
+        self._refresh_detection(raw_url)
         if not self.selected_action_key:
             return
 
@@ -507,6 +594,7 @@ class IgAutoApp(App[int]):
         self.active_verbose = verbose
         self.run_started_at = time.monotonic()
         self.log_offset = 0
+        self.log_text_chunks = []
         self.last_summary_text = ""
 
         # Switch views and configure split vs single pane
@@ -569,6 +657,7 @@ class IgAutoApp(App[int]):
                 if st.st_mtime >= self._pre_run_log_mtime:
                     if st.st_size < self.log_offset:
                         self.log_offset = 0
+                        self.log_text_chunks = []
                     if st.st_size > self.log_offset:
                         with log_path.open(
                             "r", encoding="utf-8", errors="replace"
@@ -577,6 +666,7 @@ class IgAutoApp(App[int]):
                             chunk = fh.read()
                             self.log_offset = fh.tell()
                         if chunk:
+                            self.log_text_chunks.append(chunk)
                             log_stream = self.query_one("#log-stream", RichLog)
                             for line in chunk.splitlines():
                                 log_stream.write(line)

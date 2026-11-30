@@ -8,7 +8,7 @@ Playwright automation scripts for Linux / WSL that drive the **Media Downloader*
 - **`ig_reels_auto.py`** — Downloads all reels on an Instagram profile's Reels tab row-by-row (accepts either `https://www.instagram.com/<user>/`—automatically appending `/reels/`—or `https://www.instagram.com/<user>/reels/`) with the same randomized 5–30s per-reel and 5–10m per-row delays.
 - **`ig_highlights_auto.py`** — Downloads all highlights on an Instagram profile (`https://www.instagram.com/<user>/`, dynamically discovering all highlights via the carousel) or a single highlight (`https://www.instagram.com/stories/highlights/<id>/`), pausing/resuming each slide until `"Date set."` appears.
 
-All four scripts share the same `.env` file (`URL`, `DISCORD_WEBHOOK_URL`, `CHROME_PROFILE_DIR`), overwrite their own `.log` and `_summary.txt` files each run (updated atomically after every download), and send optional Discord webhook notifications on completion, warnings, media-count mismatches, download failures, stuck downloads, login redirects, or page/network errors.
+All four scripts share the same `.env` file (`URL`, `DISCORD_WEBHOOK_URL`, `CHROME_PROFILE_DIR`), verify that the **Media Downloader** extension is installed and enabled in Chrome before navigating to Instagram (exiting immediately if missing or disabled), overwrite their own `.log` and `_summary.txt` files each run (updated atomically after every download), and send optional Discord webhook notifications on completion, warnings, media-count mismatches, download failures, stuck downloads, login redirects, or page/network errors.
 
 ---
 
@@ -70,8 +70,10 @@ uv run chrome_extension_media_downloader/ig_auto.py
 uv run chrome_extension_media_downloader/ig_auto.py --url https://www.instagram.com/<user>/
 ```
 
+- **Default URL**: when `URL` is unset, the input starts empty with `https://instagram.com` as the placeholder/default — press **Start** immediately to run `ig_stories_auto.py` on Instagram Home, or press `Ctrl+V` directly to paste any Instagram URL without clearing the field first.
 - **Verbose mode**: passes `--verbose` to the child script and splits the terminal 50/50 vertically — live `.log` on the left, live `_summary.txt` on the right.
 - **Silent mode**: shows a single full-width live view of `_summary.txt`.
+- **Copy to Clipboard**: both live panes include a **Copy Log to Clipboard** / **Copy Summary to Clipboard** button at the top for quick troubleshooting.
 - Shortcuts: `s` stops the running script cleanly (`SIGINT`, flushing `Status: interrupted`), `r` starts a new run once finished, `q` quits.
 
 ---

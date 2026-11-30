@@ -405,6 +405,91 @@ def maybe_load_extension(browser: Any, ext_dir: Path | None) -> None:
         log.info("Unpacked extension load note (may already be loaded): %s", err)
 
 
+def check_media_downloader_extension_entries(
+    extensions: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """Verify Media Downloader is present and enabled in chrome://extensions entries."""
+    disabled_match: dict[str, Any] | None = None
+    for item in extensions:
+        name = str(item.get("name", ""))
+        lower_name = name.lower()
+        if "media downloader" not in lower_name and "mediadownloader" not in lower_name:
+            continue
+        state = str(item.get("state", "")).upper()
+        ext_id = str(item.get("id", "?"))
+        if state == "ENABLED":
+            return (
+                True,
+                f"Verified Media Downloader extension is enabled ({name}, id={ext_id}).",
+            )
+        disabled_match = {"name": name, "id": ext_id, "state": state or "UNKNOWN"}
+
+    if disabled_match is not None:
+        return (
+            False,
+            (
+                f"Media Downloader extension ({disabled_match['name']}, id={disabled_match['id']}) "
+                f"is installed but not enabled (state={disabled_match['state']}). "
+                "Enable it in chrome://extensions and retry."
+            ),
+        )
+    return (
+        False,
+        (
+            "Media Downloader Chrome extension is not installed or loaded in this Chrome profile. "
+            "Install it in chrome://extensions (Load unpacked) or set EXTENSION_DIR in .env, then retry."
+        ),
+    )
+
+
+def verify_media_downloader_extension(context: Any) -> tuple[bool, str]:
+    """Query chrome://extensions via a temporary tab to verify Media Downloader is enabled."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    ext_page = None
+    try:
+        ext_page = context.new_page()
+        ext_page.goto(
+            "chrome://extensions", wait_until="domcontentloaded", timeout=10000
+        )
+        items = ext_page.evaluate(
+            """async () => {
+                if (!globalThis.chrome?.developerPrivate?.getExtensionsInfo) {
+                    return null;
+                }
+                const res = chrome.developerPrivate.getExtensionsInfo();
+                const list = res && typeof res.then === "function"
+                    ? await res
+                    : await new Promise((resolve) =>
+                        chrome.developerPrivate.getExtensionsInfo(resolve)
+                      );
+                return (list || []).map((x) => ({
+                    id: String(x.id || ""),
+                    name: String(x.name || ""),
+                    state: String(x.state || ""),
+                }));
+            }"""
+        )
+    except (PlaywrightError, OSError, RuntimeError) as err:
+        return (
+            False,
+            f"Failed to verify Media Downloader extension via chrome://extensions: {err}",
+        )
+    finally:
+        if ext_page is not None:
+            try:
+                ext_page.close()
+            except PlaywrightError:
+                pass
+
+    if not isinstance(items, list):
+        return (
+            False,
+            "Could not query chrome://extensions to verify Media Downloader extension.",
+        )
+    return check_media_downloader_extension_entries(items)
+
+
 def install_toast_observer(page: Any) -> None:
     """Install a lightweight page-side observer that tracks every Media Downloader toast update."""
     page.evaluate(
@@ -786,6 +871,14 @@ def run_automation(args: argparse.Namespace) -> int:
                     f"❌ Instagram highlights automation failed before starting: {msg}"
                 )
                 return 2
+
+            ext_ok, ext_msg = verify_media_downloader_extension(context)
+            if not ext_ok:
+                flush_summary("error", note=ext_msg)
+                log.error(ext_msg)
+                notify(f"❌ {ext_msg}")
+                return 2
+            log.info(ext_msg)
 
             if target_kind == "profile":
                 log.info("Opening profile %s to discover highlights", target_url)
