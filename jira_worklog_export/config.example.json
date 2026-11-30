@@ -1,0 +1,9 @@
+{
+  "jira_domain": "https://jira.example.invalid",
+  "email": "user@example.invalid",
+  "api_token": "",
+  "timezone_str": "UTC",
+  "number_of_holidays": 0,
+  "start_month": "2026-01-01",
+  "end_month": "2026-01-31"
+}

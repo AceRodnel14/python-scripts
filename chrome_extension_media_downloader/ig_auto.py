@@ -1,0 +1,670 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "textual>=1,<2",
+# ]
+# ///
+"""Interactive Textual TUI launcher for Instagram Media Downloader automation scripts.
+
+Prompts for a target Instagram URL (pre-filled from .env or --url), detects which
+ig_*_auto.py script applies (asking for confirmation/choice when a profile URL can
+be used for Posts, Reels, Highlights, or Stories), asks for Verbose vs Silent mode,
+and runs the chosen script via `uv run`:
+
+  - Verbose mode: 50/50 vertical split showing live <script>.log (left) and live
+    <script>_summary.txt (right), with --verbose passed to the child script.
+  - Silent mode: full-width live view of <script>_summary.txt.
+
+Usage:
+    uv run chrome_extension_media_downloader/ig_auto.py
+    uv run chrome_extension_media_downloader/ig_auto.py --url https://www.instagram.com/<user>/
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import re
+import signal
+import sys
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import ClassVar
+
+from textual.app import App, ComposeResult
+from textual.binding import BindingType
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.widgets import (
+    Button,
+    Checkbox,
+    Footer,
+    Header,
+    Input,
+    Label,
+    RadioButton,
+    RadioSet,
+    RichLog,
+    Static,
+)
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_ENV_FILE = SCRIPT_DIR / ".env"
+DEFAULT_PROFILE_DIR = Path.home() / ".mediadownloader-chrome-profile"
+
+LOGIN_RE = re.compile(r"/(accounts/login|challenge|login)\b", re.IGNORECASE)
+RESERVED_PATHS = frozenset(
+    {
+        "accounts",
+        "challenge",
+        "direct",
+        "explore",
+        "p",
+        "reel",
+        "reels",
+        "stories",
+        "tv",
+        "about",
+        "legal",
+        "developer",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ActionSpec:
+    key: str
+    label: str
+    script_name: str
+    log_name: str
+    summary_name: str
+
+
+ACTIONS: dict[str, ActionSpec] = {
+    "posts": ActionSpec(
+        key="posts",
+        label="Posts (ig_posts_auto.py)",
+        script_name="ig_posts_auto.py",
+        log_name="ig_posts_auto.log",
+        summary_name="ig_posts_auto_summary.txt",
+    ),
+    "reels": ActionSpec(
+        key="reels",
+        label="Reels (ig_reels_auto.py)",
+        script_name="ig_reels_auto.py",
+        log_name="ig_reels_auto.log",
+        summary_name="ig_reels_auto_summary.txt",
+    ),
+    "highlights": ActionSpec(
+        key="highlights",
+        label="Highlights (ig_highlights_auto.py)",
+        script_name="ig_highlights_auto.py",
+        log_name="ig_highlights_auto.log",
+        summary_name="ig_highlights_auto_summary.txt",
+    ),
+    "stories": ActionSpec(
+        key="stories",
+        label="Stories (ig_stories_auto.py)",
+        script_name="ig_stories_auto.py",
+        log_name="ig_stories_auto.log",
+        summary_name="ig_stories_auto_summary.txt",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class UrlDetection:
+    kind: str  # home | stories | highlight | reels | profile | invalid
+    candidates: tuple[str, ...]
+    message: str
+
+
+def detect_url_actions(url: str) -> UrlDetection:
+    """Inspect an Instagram URL and return which ig_*_auto actions apply."""
+    raw = (url or "").strip()
+    if not raw:
+        return UrlDetection(
+            kind="invalid",
+            candidates=(),
+            message="Enter an Instagram URL (home, profile, /reels/, /stories/, or /stories/highlights/<id>/).",
+        )
+    parsed = urllib.parse.urlsplit(raw)
+    host = parsed.netloc.lower()
+    if "instagram.com" not in host:
+        return UrlDetection(
+            kind="invalid",
+            candidates=(),
+            message="Not an instagram.com URL.",
+        )
+    if LOGIN_RE.search(parsed.path):
+        return UrlDetection(
+            kind="invalid",
+            candidates=(),
+            message="Login/challenge URLs cannot be automated directly.",
+        )
+
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts:
+        return UrlDetection(
+            kind="home",
+            candidates=("stories",),
+            message="Detected Instagram Home — will download available stories (ig_stories_auto.py).",
+        )
+    if parts[0].lower() == "stories":
+        if len(parts) >= 3 and parts[1].lower() == "highlights" and parts[2].isdigit():
+            return UrlDetection(
+                kind="highlight",
+                candidates=("highlights",),
+                message=f"Detected specific highlight ({parts[2]}) — will run ig_highlights_auto.py.",
+            )
+        if len(parts) >= 2:
+            return UrlDetection(
+                kind="stories",
+                candidates=("stories",),
+                message=f"Detected stories URL (@{parts[1]}) — will run ig_stories_auto.py.",
+            )
+        return UrlDetection(
+            kind="invalid",
+            candidates=(),
+            message="Incomplete /stories/ URL.",
+        )
+    if (
+        len(parts) == 2
+        and parts[0].lower() not in RESERVED_PATHS
+        and parts[1].lower() == "reels"
+    ):
+        return UrlDetection(
+            kind="reels",
+            candidates=("reels",),
+            message=f"Detected Reels URL (@{parts[0]}) — will run ig_reels_auto.py.",
+        )
+    if len(parts) == 1 and parts[0].lower() not in RESERVED_PATHS:
+        return UrlDetection(
+            kind="profile",
+            candidates=("posts", "reels", "highlights", "stories"),
+            message=f"Detected profile (@{parts[0]}) — choose what to download below.",
+        )
+    return UrlDetection(
+        kind="invalid",
+        candidates=(),
+        message="Unsupported Instagram URL shape. Use home, profile, /reels/, /stories/, or /stories/highlights/<id>/.",
+    )
+
+
+def load_dotenv_dict(path: Path) -> dict[str, str]:
+    """Read KEY=VALUE pairs from a .env file without mutating os.environ."""
+    loaded: dict[str, str] = {}
+    if not path.is_file():
+        return loaded
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        loaded[key] = value
+    return loaded
+
+
+def build_child_command(
+    action: ActionSpec,
+    *,
+    url: str,
+    env_file: Path,
+    verbose: bool,
+    dry_run: bool,
+) -> list[str]:
+    """Build the `uv run` command for the selected ig_*_auto.py script."""
+    cmd = [
+        "uv",
+        "run",
+        str(SCRIPT_DIR / action.script_name),
+        "--url",
+        url.strip(),
+        "--env-file",
+        str(env_file),
+    ]
+    if verbose:
+        cmd.append("--verbose")
+    if dry_run:
+        cmd.append("--dry-run")
+    return cmd
+
+
+class IgAutoApp(App[int]):
+    """Textual TUI for launching and monitoring Instagram automation scripts."""
+
+    TITLE = "Instagram Auto-Downloader"
+    CSS = """
+    #setup-view {
+        padding: 1 2;
+        height: 1fr;
+    }
+    #env-info {
+        color: $text-muted;
+        margin-bottom: 1;
+    }
+    .section-title {
+        text-style: bold;
+        margin-top: 1;
+    }
+    #detection-msg {
+        margin: 1 0;
+        padding: 0 1;
+        border: round $primary;
+    }
+    #detection-msg.error {
+        border: round $error;
+        color: $error;
+    }
+    #action-group {
+        height: auto;
+        margin-bottom: 1;
+    }
+    #mode-row {
+        height: auto;
+        margin-bottom: 1;
+    }
+    #mode-set {
+        width: 1fr;
+        height: auto;
+    }
+    #button-row {
+        height: auto;
+        margin-top: 1;
+    }
+    #button-row Button {
+        margin-right: 2;
+    }
+    #run-view {
+        height: 1fr;
+        padding: 0 1;
+    }
+    #run-status {
+        height: auto;
+        padding: 0 1;
+        background: $boost;
+        margin-bottom: 1;
+    }
+    #run-controls {
+        height: auto;
+        margin-bottom: 1;
+    }
+    #run-controls Button {
+        margin-right: 2;
+    }
+    #panes {
+        height: 1fr;
+    }
+    .pane-box {
+        border: round $primary;
+        height: 1fr;
+        width: 1fr;
+    }
+    #log-pane {
+        margin-right: 1;
+    }
+    #log-stream {
+        height: 1fr;
+        padding: 0 1;
+    }
+    #summary-scroll {
+        height: 1fr;
+        padding: 0 1;
+    }
+    .hidden {
+        display: none;
+    }
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        ("q", "quit_app", "Quit"),
+        ("s", "stop_run", "Stop"),
+        ("r", "new_run", "New Run"),
+    ]
+
+    def __init__(
+        self,
+        *,
+        initial_url: str = "",
+        env_file: Path = DEFAULT_ENV_FILE,
+    ) -> None:
+        super().__init__()
+        self.env_file = env_file
+        self.env_values = load_dotenv_dict(env_file)
+        self.initial_url = (
+            initial_url.strip()
+            or os.environ.get("URL", "").strip()
+            or self.env_values.get("URL", "").strip()
+        )
+        self.current_detection = detect_url_actions(self.initial_url)
+        self.selected_action_key: str | None = (
+            self.current_detection.candidates[0]
+            if self.current_detection.candidates
+            else None
+        )
+        self.proc: asyncio.subprocess.Process | None = None
+        self.active_action: ActionSpec | None = None
+        self.active_verbose: bool = False
+        self.run_started_at: float = 0.0
+        self.log_offset: int = 0
+        self.last_summary_text: str = ""
+        self.exit_code: int = 0
+
+    def compose(self) -> ComposeResult:
+        webhook_set = bool(
+            os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+            or self.env_values.get("DISCORD_WEBHOOK_URL", "").strip()
+        )
+        profile_val = (
+            os.environ.get("CHROME_PROFILE_DIR", "").strip()
+            or self.env_values.get("CHROME_PROFILE_DIR", "").strip()
+            or str(DEFAULT_PROFILE_DIR)
+        )
+        env_summary = (
+            f".env: {self.env_file.name} ({'loaded' if self.env_file.is_file() else 'not found'})  |  "
+            f"Discord webhook: {'configured' if webhook_set else 'disabled'}  |  "
+            f"Chrome profile: {profile_val}"
+        )
+
+        yield Header()
+
+        with VerticalScroll(id="setup-view"):
+            yield Static(env_summary, id="env-info")
+            yield Label("Instagram URL", classes="section-title")
+            yield Input(
+                value=self.initial_url,
+                placeholder="https://www.instagram.com/<user>/  (or /reels/, /stories/, /stories/highlights/<id>/)",
+                id="url-input",
+            )
+            yield Static(self.current_detection.message, id="detection-msg")
+
+            with Vertical(id="action-group"):
+                yield Label("Choose action for this profile", classes="section-title")
+                with RadioSet(id="action-set"):
+                    yield RadioButton(
+                        ACTIONS["posts"].label, id="act-posts", value=True
+                    )
+                    yield RadioButton(ACTIONS["reels"].label, id="act-reels")
+                    yield RadioButton(ACTIONS["highlights"].label, id="act-highlights")
+                    yield RadioButton(ACTIONS["stories"].label, id="act-stories")
+
+            yield Label("Output mode", classes="section-title")
+            with Horizontal(id="mode-row"):
+                with RadioSet(id="mode-set"):
+                    yield RadioButton(
+                        "Verbose — vertical split: live .log (left) + live _summary.txt (right)",
+                        id="mode-verbose",
+                        value=True,
+                    )
+                    yield RadioButton(
+                        "Silent — full-width live _summary.txt only",
+                        id="mode-silent",
+                    )
+
+            yield Checkbox(
+                "Dry run (preview without downloading or posting to Discord)",
+                id="dry-run-cb",
+            )
+
+            with Horizontal(id="button-row"):
+                yield Button("Start", variant="primary", id="start-btn")
+                yield Button("Quit", variant="default", id="quit-btn")
+
+        with Vertical(id="run-view", classes="hidden"):
+            yield Static("Ready.", id="run-status")
+            with Horizontal(id="run-controls"):
+                yield Button("Stop (s)", variant="error", id="stop-btn")
+                yield Button(
+                    "New Run (r)", variant="primary", id="new-run-btn", disabled=True
+                )
+                yield Button("Quit (q)", variant="default", id="run-quit-btn")
+            with Horizontal(id="panes"):
+                with Vertical(id="log-pane", classes="pane-box"):
+                    yield RichLog(
+                        id="log-stream", highlight=False, markup=False, wrap=True
+                    )
+                with Vertical(id="summary-pane", classes="pane-box"):
+                    with VerticalScroll(id="summary-scroll"):
+                        yield Static("Waiting for summary...", id="summary-content")
+
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self._refresh_detection(self.initial_url)
+        self.set_interval(0.5, self._poll_run)
+
+    def _refresh_detection(self, url: str) -> None:
+        det = detect_url_actions(url)
+        self.current_detection = det
+        msg_widget = self.query_one("#detection-msg", Static)
+        msg_widget.update(det.message)
+        msg_widget.set_class(det.kind == "invalid", "error")
+
+        action_group = self.query_one("#action-group", Vertical)
+        show_picker = det.kind == "profile"
+        action_group.set_class(not show_picker, "hidden")
+
+        if show_picker:
+            action_set = self.query_one("#action-set", RadioSet)
+            pressed = action_set.pressed_button
+            if pressed and pressed.id and pressed.id.startswith("act-"):
+                self.selected_action_key = pressed.id.removeprefix("act-")
+            else:
+                self.selected_action_key = "posts"
+        elif det.candidates:
+            self.selected_action_key = det.candidates[0]
+        else:
+            self.selected_action_key = None
+
+        start_btn = self.query_one("#start-btn", Button)
+        start_btn.disabled = self.selected_action_key is None
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "url-input":
+            self._refresh_detection(event.value)
+
+    def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
+        if event.radio_set.id == "action-set" and event.pressed.id:
+            self.selected_action_key = event.pressed.id.removeprefix("act-")
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        btn_id = event.button.id
+        if btn_id == "start-btn":
+            await self._start_selected_run()
+        elif btn_id == "stop-btn":
+            await self.action_stop_run()
+        elif btn_id == "new-run-btn":
+            self.action_new_run()
+        elif btn_id in ("quit-btn", "run-quit-btn"):
+            await self.action_quit_app()
+
+    async def _start_selected_run(self) -> None:
+        if self.proc is not None and self.proc.returncode is None:
+            return
+        url = self.query_one("#url-input", Input).value.strip()
+        self._refresh_detection(url)
+        if not self.selected_action_key:
+            return
+
+        action = ACTIONS[self.selected_action_key]
+        mode_set = self.query_one("#mode-set", RadioSet)
+        verbose = (
+            mode_set.pressed_button is not None
+            and mode_set.pressed_button.id == "mode-verbose"
+        )
+        dry_run = self.query_one("#dry-run-cb", Checkbox).value
+
+        self.active_action = action
+        self.active_verbose = verbose
+        self.run_started_at = time.monotonic()
+        self.log_offset = 0
+        self.last_summary_text = ""
+
+        # Switch views and configure split vs single pane
+        self.query_one("#setup-view").add_class("hidden")
+        self.query_one("#run-view").remove_class("hidden")
+
+        log_pane = self.query_one("#log-pane", Vertical)
+        summary_pane = self.query_one("#summary-pane", Vertical)
+        log_pane.border_title = f"Live Log — {action.log_name}"
+        summary_pane.border_title = f"Live Summary — {action.summary_name}"
+        log_pane.set_class(not verbose, "hidden")
+
+        log_stream = self.query_one("#log-stream", RichLog)
+        log_stream.clear()
+        self.query_one("#summary-content", Static).update(
+            f"Starting {action.script_name}..."
+        )
+        self.query_one("#stop-btn", Button).disabled = False
+        self.query_one("#new-run-btn", Button).disabled = True
+
+        cmd = build_child_command(
+            action,
+            url=url,
+            env_file=self.env_file,
+            verbose=verbose,
+            dry_run=dry_run,
+        )
+        mode_label = "verbose" if verbose else "silent"
+        dry_label = " [dry-run]" if dry_run else ""
+        self.query_one("#run-status", Static).update(
+            f"Running {action.script_name} ({mode_label}{dry_label}) — {url}"
+        )
+
+        # Clear stale log/summary read offsets before spawning
+        log_path = SCRIPT_DIR / action.log_name
+        summary_path = SCRIPT_DIR / action.summary_name
+        self._pre_run_log_mtime = (
+            log_path.stat().st_mtime if log_path.is_file() else 0.0
+        )
+        self._pre_run_summary_mtime = (
+            summary_path.stat().st_mtime if summary_path.is_file() else 0.0
+        )
+
+        self.proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def _poll_run(self) -> None:
+        if self.active_action is None:
+            return
+        log_path = SCRIPT_DIR / self.active_action.log_name
+        summary_path = SCRIPT_DIR / self.active_action.summary_name
+
+        if self.active_verbose and log_path.is_file():
+            try:
+                st = log_path.stat()
+                if st.st_mtime >= self._pre_run_log_mtime:
+                    if st.st_size < self.log_offset:
+                        self.log_offset = 0
+                    if st.st_size > self.log_offset:
+                        with log_path.open(
+                            "r", encoding="utf-8", errors="replace"
+                        ) as fh:
+                            fh.seek(self.log_offset)
+                            chunk = fh.read()
+                            self.log_offset = fh.tell()
+                        if chunk:
+                            log_stream = self.query_one("#log-stream", RichLog)
+                            for line in chunk.splitlines():
+                                log_stream.write(line)
+            except OSError:
+                pass
+
+        if summary_path.is_file():
+            try:
+                st = summary_path.stat()
+                if st.st_mtime >= self._pre_run_summary_mtime:
+                    text = summary_path.read_text(encoding="utf-8", errors="replace")
+                    if text != self.last_summary_text:
+                        self.last_summary_text = text
+                        self.query_one("#summary-content", Static).update(text)
+            except OSError:
+                pass
+
+        if self.proc is not None:
+            rc = self.proc.returncode
+            elapsed = int(time.monotonic() - self.run_started_at)
+            if rc is not None:
+                self.exit_code = rc
+                status_text = f"Finished {self.active_action.script_name} — exit code {rc} ({elapsed}s)"
+                self.query_one("#run-status", Static).update(status_text)
+                self.query_one("#stop-btn", Button).disabled = True
+                self.query_one("#new-run-btn", Button).disabled = False
+                self.proc = None
+            else:
+                mode_label = "verbose" if self.active_verbose else "silent"
+                self.query_one("#run-status", Static).update(
+                    f"Running {self.active_action.script_name} ({mode_label}) — {elapsed}s elapsed"
+                )
+
+    async def action_stop_run(self) -> None:
+        if self.proc is not None and self.proc.returncode is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGINT)
+            except ProcessLookupError:
+                pass
+            self.query_one("#run-status", Static).update(
+                "Sending interrupt (SIGINT) to stop cleanly..."
+            )
+
+    def action_new_run(self) -> None:
+        if self.proc is not None and self.proc.returncode is None:
+            return
+        self.active_action = None
+        self.query_one("#run-view").add_class("hidden")
+        self.query_one("#setup-view").remove_class("hidden")
+
+    async def action_quit_app(self) -> None:
+        if self.proc is not None and self.proc.returncode is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGINT)
+                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
+            except (ProcessLookupError, TimeoutError):
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.exit(self.exit_code)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Interactive Textual TUI launcher for Instagram Media Downloader scripts."
+    )
+    parser.add_argument(
+        "--url",
+        default="",
+        help="Optional initial Instagram URL to pre-fill in the TUI.",
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=DEFAULT_ENV_FILE,
+        help=f"Path to .env file (default: {DEFAULT_ENV_FILE}).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    app = IgAutoApp(initial_url=args.url, env_file=args.env_file)
+    result = app.run()
+    return int(result) if isinstance(result, int) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

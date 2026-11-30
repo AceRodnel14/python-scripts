@@ -1,2 +1,11 @@
-MediaMetadataUpdater/v2/exiftool_files
-MediaMetadataUpdater/v2/exiftool.exe
+media_metadata/v2/exiftool_files
+media_metadata/v2/exiftool.exe
+__pycache__/
+.venv/
+jira_worklog_export/config.json
+jira_worklog_export/generated_*.csv
+.pytest_cache/
+.ruff_cache/
+.env
+chrome_extension_media_downloader/*.log
+chrome_extension_media_downloader/*_summary.txt

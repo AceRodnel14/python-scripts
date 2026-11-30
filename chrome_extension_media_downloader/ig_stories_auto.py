@@ -1,0 +1,1039 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["playwright==1.64.1"]
+# ///
+"""Automate downloading Instagram stories via the Media Downloader Chrome extension.
+
+Flow:
+1. Open (or attach to) a visible WSL/desktop Google Chrome using a dedicated profile
+   that is already logged into Instagram with Media Downloader installed/loaded.
+2. Open https://www.instagram.com/ and click the first unseen story (or the very
+   first story with --include-seen).
+3. For each story URL:
+   - Click the Media Downloader story button (.md-download-btn[data-md-kind="story"]).
+   - Blur the button and press Space to pause playback while downloading.
+   - Wait for the extension toast confirming the file was saved and date set.
+   - Press Space to resume playback.
+   - Wait for the URL to advance to the next story or return to instagram.com.
+4. Notify Discord via webhook (DISCORD_WEBHOOK_URL env var or --webhook-url):
+   - When returned to instagram.com: all available stories downloaded.
+   - If stuck on the same URL (or download) for --stuck-timeout seconds (default 300s):
+     alert to check manually and exit non-zero.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+CDP_HOST_DEFAULT = "127.0.0.1"
+CDP_PORT_DEFAULT = 9222
+DEFAULT_PROFILE_DIR = Path.home() / ".mediadownloader-chrome-profile"
+DEFAULT_EXT_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_ENV_FILE = Path(__file__).resolve().parent / ".env"
+DEFAULT_LOG_FILE = Path(__file__).resolve().parent / "ig_stories_auto.log"
+DEFAULT_SUMMARY_FILE = Path(__file__).resolve().parent / "ig_stories_auto_summary.txt"
+DEFAULT_START_URL = "https://www.instagram.com/"
+STORY_BTN_SELECTOR = '.md-download-btn[data-md-kind="story"]'
+STORY_TRAY_SELECTOR = 'div[role="button"][aria-label^="Story by "]'
+PROFILE_AVATAR_SELECTOR = 'header img[alt*="profile picture"]'
+VIEW_STORY_SELECTOR = (
+    'button:has-text("View story"), div[role="button"]:has-text("View story")'
+)
+PROFILE_AVATAR_SELECTOR = 'header img[alt*="profile picture"]'
+VIEW_STORY_SELECTOR = (
+    'button:has-text("View story"), div[role="button"]:has-text("View story")'
+)
+TOAST_Z_INDEX = "2147483000"
+
+LOGIN_RE = re.compile(r"/(accounts/login|challenge|login)\b", re.IGNORECASE)
+PAGE_ERROR_PATTERNS = (
+    "sorry, this page isn't available",
+    "something went wrong",
+    "there's an issue and the page could not be loaded",
+    "please wait a few minutes before you try again",
+    "this page isn't working",
+    "no internet",
+)
+RESERVED_PATHS = frozenset(
+    {
+        "accounts",
+        "challenge",
+        "direct",
+        "explore",
+        "p",
+        "reel",
+        "reels",
+        "stories",
+        "tv",
+    }
+)
+
+log = logging.getLogger("ig_stories_auto")
+browser_log = logging.getLogger("ig_stories_auto.browser")
+
+
+def configure_logging(log_file: Path, verbose: bool = False) -> None:
+    """Configure console + always-overwritten session file logging."""
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    file_handler = logging.FileHandler(log_file, mode="w", encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(fmt)
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
+    stream_handler.setFormatter(fmt)
+
+    log.handlers.clear()
+    log.setLevel(logging.DEBUG)
+    log.propagate = False
+    log.addHandler(file_handler)
+    log.addHandler(stream_handler)
+
+    # Browser console logs always go to the session log file; only show in terminal when --verbose.
+    browser_log.handlers.clear()
+    browser_log.setLevel(logging.DEBUG)
+    browser_log.propagate = False
+    browser_log.addHandler(file_handler)
+    if verbose:
+        browser_log.addHandler(stream_handler)
+
+
+@dataclass(frozen=True)
+class ToastState:
+    kind: str  # progress | date_set | warning | error | unknown
+    text: str
+    bg: str = ""
+
+
+def normalize_url(url: str) -> str:
+    """Normalize an Instagram URL for equality checks (scheme/host/path without trailing slash)."""
+    parsed = urllib.parse.urlsplit(url)
+    path = parsed.path.rstrip("/") or "/"
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
+
+
+def classify_url(url: str) -> str:
+    """Return 'story', 'home', 'profile', 'login', or 'other' for an Instagram URL."""
+    if not url:
+        return "other"
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.netloc.lower()
+    if "instagram.com" not in host:
+        return "other"
+    if LOGIN_RE.search(parsed.path):
+        return "login"
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts:
+        return "home"
+    if parts[0] == "stories":
+        return "story"
+    if len(parts) == 1 and parts[0].lower() not in RESERVED_PATHS:
+        return "profile"
+    return "other"
+
+
+def classify_toast(text: str, bg: str = "") -> ToastState:
+    """Classify a Media Downloader toast message."""
+    t = text.strip()
+    if not t:
+        return ToastState("unknown", "", bg)
+    if t.startswith("Downloading") or "The dates are set when they are done" in t:
+        return ToastState("progress", t, bg)
+    if t.startswith("Saved "):
+        if "Date set." in t or "Dates set." in t:
+            return ToastState("date_set", t, bg)
+        if "not set:" in t or "Date not set" in t:
+            return ToastState("warning", t, bg)
+        return ToastState("date_set", t, bg)
+    if t.startswith("Only ") or "failed" in t.lower() or "error" in t.lower():
+        return ToastState("error", t, bg)
+    m = re.match(r"rgba?\((\d+),\s*(\d+),\s*(\d+)", bg)
+    if m:
+        r, g, b = (int(x) for x in m.groups())
+        if r > 150 and g < 90 and b < 90:
+            return ToastState("error", t, bg)
+        if r > 150 and 80 <= g <= 140 and b < 60:
+            return ToastState("warning", t, bg)
+    return ToastState("unknown", t, bg)
+
+
+DOWNLOADING_COUNT_RE = re.compile(r"Downloading\s+(\d+)\s+files?", re.IGNORECASE)
+SAVED_OF_RE = re.compile(r"Saved\s+(\d+)\s+of\s+(\d+)\s+files?", re.IGNORECASE)
+ONLY_OF_RE = re.compile(r"Only\s+(\d+)\s+of\s+(\d+)\s+files?\s+saved", re.IGNORECASE)
+
+
+def parse_progress_expected(text: str) -> int | None:
+    """Extract expected file count from Media Downloader's 'Downloading N file(s)...' toast."""
+    m = DOWNLOADING_COUNT_RE.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+def parse_toast_counts(
+    text: str, kind: str, progress_expected: int | None = None
+) -> tuple[int, int]:
+    """Return (saved, expected) media counts parsed from a terminal Media Downloader toast."""
+    t = (text or "").strip()
+    m = SAVED_OF_RE.search(t)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m = ONLY_OF_RE.search(t)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    if t.startswith("Saved "):
+        expected = progress_expected if progress_expected is not None else 1
+        return 1, expected
+    if kind == "error":
+        return 0, progress_expected or 0
+    return 0, progress_expected or 0
+
+
+def extract_story_username(url: str) -> str:
+    """Return the username from an Instagram /stories/<user>/... URL."""
+    parts = [p for p in urllib.parse.urlsplit(url).path.split("/") if p]
+    if len(parts) >= 2 and parts[0] == "stories":
+        return parts[1]
+    return "unknown"
+
+
+def write_story_summary(
+    summary_file: Path,
+    *,
+    status: str,
+    target_url: str,
+    stories_by_user: dict[str, list[dict[str, Any]]],
+    total_stories: int,
+    total_saved_media: int,
+    total_expected_media: int,
+    warnings_count: int,
+    errors_count: int,
+    mismatches_count: int,
+    note: str = "",
+) -> None:
+    """Atomically write the plain-text story summary file."""
+    summary_file.parent.mkdir(parents=True, exist_ok=True)
+    match_label = (
+        "MATCH"
+        if total_saved_media == total_expected_media and mismatches_count == 0
+        else "MISMATCH"
+    )
+    lines = [
+        f"Status: {status}",
+        f"Target: {target_url}",
+        f"Users: {len(stories_by_user)}",
+        f"Total stories downloaded: {total_stories}",
+        f"Total media expected: {total_expected_media}",
+        f"Total media downloaded: {total_saved_media} ({match_label})",
+        f"Warnings: {warnings_count} | Errors: {errors_count} | Mismatches: {mismatches_count}",
+    ]
+    if note:
+        lines.append(f"Note: {note}")
+    lines.append("")
+    lines.append("Stories per user:")
+    if not stories_by_user:
+        lines.append("  (none yet)")
+    else:
+        for user, entries in stories_by_user.items():
+            lines.append(f"- {user} ({len(entries)}):")
+            for entry in entries:
+                flag = " [MISMATCH]" if entry["mismatch"] else ""
+                detail = f" — {entry['detail']}" if entry["detail"] else ""
+                lines.append(
+                    f"  - {entry['url']} [{entry['status']}] "
+                    f"media: {entry['saved']}/{entry['expected']}{flag}{detail}"
+                )
+    tmp_path = summary_file.with_suffix(summary_file.suffix + ".tmp")
+    tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp_path, summary_file)
+
+
+def detect_page_error(body_text: str) -> str | None:
+    """Return the matched Instagram/browser error banner text, if present."""
+    lower = body_text.lower()
+    for pattern in PAGE_ERROR_PATTERNS:
+        if pattern in lower:
+            return pattern
+    return None
+
+
+def read_page_error(page: Any) -> str | None:
+    """Check the current page body for known Instagram/network error messages."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        text = page.evaluate("() => (document.body && document.body.innerText) || ''")
+    except PlaywrightError:
+        log.debug("Could not read page body text", exc_info=True)
+        return None
+    return detect_page_error(text) if isinstance(text, str) else None
+
+
+def pick_story_index(aria_labels: list[str], include_seen: bool) -> int | None:
+    """Pick the index of the first unseen story, or index 0 when include_seen is True."""
+    if not aria_labels:
+        return None
+    if include_seen:
+        return 0
+    for idx, label in enumerate(aria_labels):
+        if "not seen" in label.lower():
+            return idx
+    return None
+
+
+def load_dotenv(path: Path) -> dict[str, str]:
+    """Load simple KEY=VALUE pairs from a .env file without overriding os.environ."""
+    loaded: dict[str, str] = {}
+    if not path.is_file():
+        return loaded
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        loaded[key] = value
+        os.environ.setdefault(key, value)
+    return loaded
+
+
+def send_discord(webhook_url: str | None, message: str, dry_run: bool = False) -> bool:
+    """Post a message to a Discord webhook. Returns True on success."""
+    if dry_run:
+        log.info("[dry-run] Would notify Discord: %s", message)
+        return True
+    if not webhook_url or not webhook_url.strip():
+        log.info("Discord webhook not configured; skipping notification.")
+        return False
+    payload = json.dumps({"content": message}).encode("utf-8")
+    req = urllib.request.Request(
+        webhook_url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "ig-stories-auto/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            ok = 200 <= resp.status < 300
+            if not ok:
+                log.warning("Discord webhook returned HTTP %s", resp.status)
+            return ok
+    except (OSError, urllib.error.URLError) as err:
+        log.error("Failed to send Discord notification: %s", err)
+        return False
+
+
+def cdp_up(cdp_url: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{cdp_url}/json/version", timeout=1.5) as resp:
+            return resp.status == 200
+    except (OSError, urllib.error.URLError):
+        return False
+
+
+def ensure_chrome(
+    chrome_bin: str,
+    profile_dir: Path,
+    cdp_host: str,
+    cdp_port: int,
+) -> str:
+    """Ensure a visible Chrome instance is listening on CDP and return its base URL."""
+    cdp_url = f"http://{cdp_host}:{cdp_port}"
+    if cdp_up(cdp_url):
+        log.info("Chrome already listening on %s; attaching", cdp_url)
+        return cdp_url
+    cmd = [
+        chrome_bin,
+        f"--user-data-dir={profile_dir}",
+        f"--remote-debugging-port={cdp_port}",
+        f"--remote-debugging-address={cdp_host}",
+        "--enable-unsafe-extension-debugging",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    log.info("Launching visible Chrome: %s", " ".join(cmd))
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(60):
+        if cdp_up(cdp_url):
+            log.info("Chrome CDP is ready")
+            return cdp_url
+        time.sleep(0.5)
+    raise RuntimeError(
+        f"Chrome did not open {cdp_url} within 30s. If Chrome is already running with "
+        f"profile {profile_dir} without --remote-debugging-port, close it and retry."
+    )
+
+
+def read_toast(page: Any) -> ToastState | None:
+    """Read the currently visible Media Downloader toast, if any."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        raw = page.evaluate(
+            """(zIndex) => {
+                const divs = document.querySelectorAll('div');
+                for (const el of divs) {
+                    if (el.style && el.style.zIndex === zIndex) {
+                        const cs = getComputedStyle(el);
+                        if (cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0') {
+                            return { text: (el.innerText || '').trim(), bg: cs.backgroundColor };
+                        }
+                    }
+                }
+                return null;
+            }""",
+            TOAST_Z_INDEX,
+        )
+    except PlaywrightError:
+        log.debug("Failed to read toast during navigation", exc_info=True)
+        return None
+    if not raw or not raw.get("text"):
+        return None
+    return classify_toast(raw["text"], raw.get("bg", ""))
+
+
+def blur_active_element(page: Any) -> None:
+    """Remove focus from any button so pressing Space controls the story player."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        page.evaluate(
+            """() => {
+                if (document.activeElement && typeof document.activeElement.blur === 'function') {
+                    document.activeElement.blur();
+                }
+            }"""
+        )
+    except PlaywrightError:
+        log.debug("Failed to blur active element", exc_info=True)
+
+
+def press_space(page: Any) -> None:
+    blur_active_element(page)
+    page.keyboard.press("Space")
+
+
+def wait_for_download_complete(
+    page: Any,
+    prev_toast_text: str,
+    timeout_s: float,
+    poll_s: float = 0.4,
+) -> tuple[ToastState | None, int | None]:
+    """Wait until a new final Media Downloader toast appears (date_set, warning, or error)."""
+    deadline = time.monotonic() + timeout_s
+    saw_progress = False
+    progress_expected: int | None = None
+    while time.monotonic() < deadline:
+        toast = read_toast(page)
+        if toast:
+            if toast.kind == "progress":
+                saw_progress = True
+                parsed_expected = parse_progress_expected(toast.text)
+                if parsed_expected is not None:
+                    progress_expected = parsed_expected
+            elif toast.kind in ("date_set", "warning", "error") and (
+                saw_progress or toast.text != prev_toast_text
+            ):
+                return toast, progress_expected
+        time.sleep(poll_s)
+    return None, progress_expected
+
+
+def wait_for_url_change(
+    page: Any,
+    current_url: str,
+    timeout_s: float,
+    poll_s: float = 0.5,
+) -> str | None:
+    """Wait until page.url differs from current_url. Returns the new URL or None on timeout."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        now_url = page.url
+        if now_url != current_url:
+            return now_url
+        time.sleep(poll_s)
+    return None
+
+
+def run_automation(args: argparse.Namespace) -> int:
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+    from playwright.sync_api import sync_playwright
+
+    load_dotenv(args.env_file)
+    webhook_url = (
+        args.webhook_url
+        if args.webhook_url is not None
+        else os.environ.get("DISCORD_WEBHOOK_URL", "")
+    ).strip() or None
+
+    def notify(msg: str) -> None:
+        send_discord(webhook_url, msg, dry_run=args.dry_run)
+
+    env_url = os.environ.get("URL", "").strip()
+    start_url = (args.url or env_url or DEFAULT_START_URL).strip()
+    start_kind = classify_url(start_url)
+    if start_kind not in ("home", "profile", "story"):
+        msg = f"Unsupported URL {start_url!r}; pass instagram.com, a user profile, or a /stories/... URL."
+        log.error(msg)
+        notify(f"❌ {msg}")
+        return 2
+
+    env_profile = os.environ.get("CHROME_PROFILE_DIR", "").strip()
+    profile_dir = (
+        args.profile_dir
+        if args.profile_dir is not None
+        else Path(env_profile).expanduser()
+        if env_profile
+        else DEFAULT_PROFILE_DIR
+    )
+
+    try:
+        cdp_url = ensure_chrome(
+            args.chrome_bin, profile_dir, args.cdp_host, args.cdp_port
+        )
+    except (OSError, RuntimeError) as err:
+        msg = f"Failed to start Chrome: {err}"
+        log.error(msg)
+        notify(f"❌ {msg}")
+        return 2
+
+    started_at = time.monotonic()
+    saved_count = 0
+    total_saved_media = 0
+    total_expected_media = 0
+    stories_by_user: dict[str, list[dict[str, Any]]] = {}
+    warnings: list[str] = []
+    errors: list[str] = []
+    mismatches: list[str] = []
+
+    def flush_summary(status: str, note: str = "") -> None:
+        write_story_summary(
+            args.summary_file,
+            status=status,
+            target_url=start_url,
+            stories_by_user=stories_by_user,
+            total_stories=saved_count,
+            total_saved_media=total_saved_media,
+            total_expected_media=total_expected_media,
+            warnings_count=len(warnings),
+            errors_count=len(errors),
+            mismatches_count=len(mismatches),
+            note=note,
+        )
+
+    flush_summary("running")
+
+    try:
+        with sync_playwright() as pw:
+            try:
+                browser = pw.chromium.connect_over_cdp(cdp_url)
+                context = (
+                    browser.contexts[0] if browser.contexts else browser.new_context()
+                )
+
+                def on_console(msg: Any) -> None:
+                    try:
+                        txt = msg.text
+                        url = msg.page.url if msg.page else ""
+                        if "mediadownloader" in txt.lower():
+                            log.info("[browser:%s] %s (%s)", msg.type, txt, url)
+                        else:
+                            browser_log.info("[browser:%s] %s (%s)", msg.type, txt, url)
+                    except PlaywrightError:
+                        log.debug(
+                            "Failed to capture browser console message", exc_info=True
+                        )
+
+                def on_weberror(err: Any) -> None:
+                    try:
+                        url = err.page.url if err.page else ""
+                        browser_log.error("[weberror] %s (%s)", err.error, url)
+                    except PlaywrightError:
+                        log.debug("Failed to capture browser weberror", exc_info=True)
+
+                context.on("console", on_console)
+                context.on("weberror", on_weberror)
+
+                cdp = browser.new_browser_cdp_session()
+                cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
+
+                env_ext = os.environ.get("EXTENSION_DIR", "").strip()
+                ext_dir = (
+                    None
+                    if args.no_load_extension
+                    else (
+                        args.extension_dir
+                        if args.extension_dir is not None
+                        else Path(env_ext).expanduser()
+                        if env_ext
+                        else DEFAULT_EXT_DIR
+                    )
+                )
+                if (
+                    ext_dir
+                    and ext_dir.is_dir()
+                    and (ext_dir / "manifest.json").is_file()
+                ):
+                    ext = cdp.send("Extensions.loadUnpacked", {"path": str(ext_dir)})
+                    log.info(
+                        "Loaded unpacked extension id=%s from %s",
+                        ext.get("id", "?"),
+                        args.extension_dir,
+                    )
+            except PlaywrightError as err:
+                msg = f"Chrome/extension setup failed: {err}"
+                log.error(msg)
+                notify(f"❌ {msg}")
+                return 2
+
+            page = next(
+                (p for p in context.pages if "instagram.com" in (p.url or "")),
+                None,
+            )
+            if page is None:
+                page = (
+                    next(
+                        (
+                            p
+                            for p in context.pages
+                            if p.url in ("about:blank", "chrome://newtab/", "")
+                        ),
+                        None,
+                    )
+                    or context.new_page()
+                )
+
+            log.info("Opening %s", start_url)
+            try:
+                resp = page.goto(
+                    start_url, wait_until="domcontentloaded", timeout=30000
+                )
+            except (PlaywrightTimeoutError, PlaywrightError) as err:
+                msg = f"Failed to load {start_url}: {err}"
+                log.error(msg)
+                notify(f"❌ {msg}")
+                return 1
+
+            if resp is not None and resp.status >= 400:
+                msg = f"Instagram page {start_url} returned HTTP {resp.status}. Please check manually."
+                log.error(msg)
+                notify(f"❌ {msg}")
+                return 1
+
+            try:
+                page.bring_to_front()
+            except PlaywrightError:
+                log.debug("Could not bring tab to front", exc_info=True)
+
+            if classify_url(page.url) == "login":
+                msg = "Instagram login required in Chrome; please log in manually and re-run."
+                log.error(msg)
+                notify(f"⚠️ {msg}")
+                return 2
+
+            page_err = read_page_error(page)
+            if page_err:
+                msg = f"Instagram page error on {page.url}: '{page_err}'. Please check manually."
+                log.error(msg)
+                notify(f"❌ {msg}")
+                return 1
+
+            if start_kind == "home":
+                try:
+                    page.locator(STORY_TRAY_SELECTOR).first.wait_for(
+                        state="visible", timeout=20000
+                    )
+                except PlaywrightTimeoutError:
+                    if classify_url(page.url) == "login":
+                        msg = "Instagram login required in Chrome; please log in manually and re-run."
+                        log.error(msg)
+                        notify(f"⚠️ {msg}")
+                        return 2
+                    page_err = read_page_error(page)
+                    if page_err:
+                        msg = f"Instagram page failed to load ({page_err}). Please check manually."
+                        log.error(msg)
+                        notify(f"❌ {msg}")
+                        return 1
+                    msg = "No Instagram stories found in the story tray."
+                    log.info(msg)
+                    notify(f"ℹ️ {msg}")
+                    return 0
+
+                tray_buttons = page.locator(STORY_TRAY_SELECTOR)
+                count = tray_buttons.count()
+                labels = [
+                    tray_buttons.nth(i).get_attribute("aria-label") or ""
+                    for i in range(count)
+                ]
+                pick = pick_story_index(labels, include_seen=args.include_seen)
+                if pick is None:
+                    msg = "All visible Instagram stories are already marked seen; nothing to download."
+                    log.info(msg)
+                    notify(f"✅ {msg}")
+                    return 0
+
+                log.info("Clicking first story [%d]: %s", pick, labels[pick])
+                tray_buttons.nth(pick).click()
+
+                story_url = wait_for_url_change(page, start_url, timeout_s=20.0)
+                if not story_url or classify_url(story_url) != "story":
+                    msg = f"Failed to open story viewer (current URL: {page.url}). Please check manually."
+                    log.error(msg)
+                    notify(f"⚠️ {msg}")
+                    return 1
+            elif start_kind == "profile":
+                try:
+                    avatar = page.locator(PROFILE_AVATAR_SELECTOR).first
+                    avatar.wait_for(state="visible", timeout=20000)
+                except PlaywrightTimeoutError:
+                    page_err = read_page_error(page)
+                    detail = f" ({page_err})" if page_err else ""
+                    msg = f"Could not find profile avatar on {start_url}{detail}. Please check manually."
+                    log.error(msg)
+                    notify(f"❌ {msg}")
+                    return 1
+
+                profile_url = page.url
+                log.info("Clicking profile avatar to open stories on %s", profile_url)
+                avatar.click()
+                story_url = wait_for_url_change(page, profile_url, timeout_s=10.0)
+                if not story_url or classify_url(story_url) != "story":
+                    msg = f"No active stories available on {start_url}."
+                    log.info(msg)
+                    notify(f"ℹ️ {msg}")
+                    return 0
+            else:
+                # Direct /stories/... URL: click "View story" interstitial if Instagram shows one
+                view_btn = page.locator(VIEW_STORY_SELECTOR).first
+                try:
+                    view_btn.wait_for(state="visible", timeout=3000)
+                    log.info("Clicking 'View story' prompt")
+                    view_btn.click()
+                except PlaywrightTimeoutError:
+                    log.debug("No 'View story' prompt shown")
+
+            return_url_norm = (
+                normalize_url(start_url) if start_kind != "story" else None
+            )
+
+            while True:
+                current_url = page.url
+                kind = classify_url(current_url)
+                returned_home_or_start = kind != "story" or (
+                    return_url_norm is not None
+                    and normalize_url(current_url) == return_url_norm
+                )
+                if returned_home_or_start:
+                    elapsed = int(time.monotonic() - started_at)
+                    target_label = (
+                        start_url
+                        if normalize_url(start_url) != normalize_url(DEFAULT_START_URL)
+                        else "Instagram"
+                    )
+                    verb = "visited (dry-run)" if args.dry_run else "downloaded"
+                    has_mismatch = total_saved_media != total_expected_media or bool(
+                        mismatches
+                    )
+                    if has_mismatch:
+                        summary = (
+                            f"⚠️ Stories finished with media count mismatch for {target_label} — "
+                            f"{saved_count} story/stories across {len(stories_by_user)} user(s), "
+                            f"{total_saved_media} media {verb} (expected {total_expected_media}) in {elapsed}s"
+                        )
+                    else:
+                        summary = (
+                            f"✅ All currently available stories for {target_label} are downloaded! "
+                            f"({saved_count} story/stories across {len(stories_by_user)} user(s), "
+                            f"{total_saved_media} media {verb} in {elapsed}s"
+                        )
+                    if warnings:
+                        summary += f", {len(warnings)} warning(s)"
+                    if errors:
+                        summary += f", {len(errors)} error(s)"
+                    if not has_mismatch:
+                        summary += ")"
+                    flush_summary(
+                        "completed_with_issues"
+                        if (errors or has_mismatch)
+                        else "completed"
+                    )
+                    log.info(summary)
+                    notify(summary)
+                    return 1 if (errors or has_mismatch) else 0
+
+                log.info("Processing story: %s", current_url)
+                btn = page.locator(STORY_BTN_SELECTOR).first
+                try:
+                    btn.wait_for(state="visible", timeout=15000)
+                except PlaywrightTimeoutError:
+                    if classify_url(page.url) != "story":
+                        continue
+                    page_err = read_page_error(page)
+                    detail = f" ({page_err})" if page_err else ""
+                    msg = (
+                        f"⚠️ Media Downloader button did not appear on {current_url}{detail}. "
+                        "Please check manually."
+                    )
+                    flush_summary("error", note=msg)
+                    log.error(msg)
+                    notify(msg)
+                    return 1
+
+                story_user = extract_story_username(current_url)
+                if args.dry_run:
+                    saved_count += 1
+                    total_saved_media += 1
+                    total_expected_media += 1
+                    stories_by_user.setdefault(story_user, []).append(
+                        {
+                            "url": current_url,
+                            "status": "dry-run",
+                            "saved": 1,
+                            "expected": 1,
+                            "mismatch": False,
+                            "detail": "",
+                        }
+                    )
+                    flush_summary("running")
+                    log.info(
+                        "[dry-run] Would click download, pause, wait for date-set toast, and resume on %s",
+                        current_url,
+                    )
+                else:
+                    prev_toast = read_toast(page)
+                    prev_text = prev_toast.text if prev_toast else ""
+
+                    # 1. Click Media Downloader download button
+                    btn.click()
+                    # 2. Pause playback with Space (after blurring the button)
+                    time.sleep(0.15)
+                    press_space(page)
+                    log.info("Clicked download and paused story")
+
+                    # 3. Wait for toast confirming save + date set (or warning/error)
+                    toast, progress_expected = wait_for_download_complete(
+                        page, prev_text, timeout_s=args.stuck_timeout
+                    )
+                    if toast is None:
+                        msg = (
+                            f"⚠️ Stuck waiting for download/date-set toast for {int(args.stuck_timeout)}s "
+                            f"on {current_url}. Please check manually."
+                        )
+                        flush_summary("error", note=msg)
+                        log.error(msg)
+                        notify(msg)
+                        return 1
+
+                    log.info("Toast [%s]: %s", toast.kind, toast.text)
+                    item_saved, item_expected = parse_toast_counts(
+                        toast.text, toast.kind, progress_expected
+                    )
+                    item_mismatch = item_saved != item_expected
+                    total_saved_media += item_saved
+                    total_expected_media += item_expected
+
+                    if toast.kind == "date_set":
+                        saved_count += 1
+                        item_status = "ok"
+                        item_detail = ""
+                    elif toast.kind == "warning":
+                        saved_count += 1
+                        item_status = "warning"
+                        item_detail = toast.text
+                        warnings.append(f"{current_url}: {toast.text}")
+                        notify(
+                            f"⚠️ Downloaded with warning on {current_url}: {toast.text}"
+                        )
+                    else:
+                        item_status = "error"
+                        item_detail = toast.text
+                        errors.append(f"{current_url}: {toast.text}")
+                        notify(f"❌ Download failed on {current_url}: {toast.text}")
+
+                    if item_mismatch:
+                        mismatch_msg = (
+                            f"⚠️ Media count mismatch on {current_url}: "
+                            f"downloaded {item_saved} of {item_expected} expected ({toast.text})"
+                        )
+                        mismatches.append(mismatch_msg)
+                        log.warning(mismatch_msg)
+                        notify(mismatch_msg)
+
+                    stories_by_user.setdefault(story_user, []).append(
+                        {
+                            "url": current_url,
+                            "status": item_status,
+                            "saved": item_saved,
+                            "expected": item_expected,
+                            "mismatch": item_mismatch,
+                            "detail": item_detail,
+                        }
+                    )
+                    flush_summary("running")
+
+                    # 4. Resume playback with Space
+                    press_space(page)
+                    log.info("Resumed story; waiting for URL change")
+
+                # 5. Wait for URL to advance (or return to start/home)
+                next_url = wait_for_url_change(
+                    page, current_url, timeout_s=args.stuck_timeout
+                )
+                if next_url is None:
+                    page_err = read_page_error(page)
+                    detail = f" ({page_err})" if page_err else ""
+                    msg = (
+                        f"⚠️ Instagram story URL has not changed for {int(args.stuck_timeout)}s "
+                        f"(stuck on {current_url}{detail}). Please check manually."
+                    )
+                    flush_summary("error", note=msg)
+                    log.error(msg)
+                    notify(msg)
+                    return 1
+    except KeyboardInterrupt:
+        flush_summary("interrupted", note="Interrupted by user.")
+        log.info("Interrupted by user.")
+        return 130
+    except (PlaywrightError, OSError, RuntimeError) as err:
+        flush_summary("error", note=f"{type(err).__name__}: {err}")
+        log.exception("Unexpected error during story automation")
+        notify(
+            f"❌ Instagram story automation stopped with an error: {type(err).__name__}: {err}"
+        )
+        return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Auto-download Instagram stories via Media Downloader and notify Discord."
+    )
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=DEFAULT_ENV_FILE,
+        help=f"Path to .env file (default: {DEFAULT_ENV_FILE}).",
+    )
+    parser.add_argument(
+        "--url",
+        default=None,
+        help=(
+            "Starting Instagram URL (overrides URL in .env; defaults to "
+            "https://www.instagram.com/). Supports home, user profile, or /stories/... URLs."
+        ),
+    )
+    parser.add_argument(
+        "--webhook-url",
+        default=None,
+        help="Discord webhook URL (overrides DISCORD_WEBHOOK_URL in .env; leave empty to disable).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Walk through stories and log actions without clicking download or posting to Discord.",
+    )
+    parser.add_argument(
+        "--profile-dir",
+        type=Path,
+        default=None,
+        help=(
+            f"Chrome user-data-dir (overrides CHROME_PROFILE_DIR in .env; "
+            f"default: {DEFAULT_PROFILE_DIR})."
+        ),
+    )
+    parser.add_argument(
+        "--chrome-bin",
+        default="google-chrome",
+        help="Chrome executable (default: google-chrome).",
+    )
+    parser.add_argument(
+        "--cdp-host",
+        default=CDP_HOST_DEFAULT,
+        help=f"CDP host (default: {CDP_HOST_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--cdp-port",
+        type=int,
+        default=CDP_PORT_DEFAULT,
+        help=f"CDP port (default: {CDP_PORT_DEFAULT}).",
+    )
+    parser.add_argument(
+        "--extension-dir",
+        type=Path,
+        default=None,
+        help="Unpacked media-downloader extension directory to load via CDP (overrides EXTENSION_DIR in .env).",
+    )
+    parser.add_argument(
+        "--no-load-extension",
+        action="store_true",
+        help="Skip CDP Extensions.loadUnpacked (use the extension already installed in the profile).",
+    )
+    parser.add_argument(
+        "--include-seen",
+        action="store_true",
+        help="Start from the very first story tile even if already marked seen.",
+    )
+    parser.add_argument(
+        "--stuck-timeout",
+        type=float,
+        default=300.0,
+        help="Seconds without a URL/toast change before alerting Discord and exiting (default: 300).",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        default=DEFAULT_LOG_FILE,
+        help=f"Session log file, overwritten each run (default: {DEFAULT_LOG_FILE}).",
+    )
+    parser.add_argument(
+        "--summary-file",
+        type=Path,
+        default=DEFAULT_SUMMARY_FILE,
+        help=f"Plain-text summary file, overwritten each run and updated after every download (default: {DEFAULT_SUMMARY_FILE}).",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    configure_logging(args.log_file, verbose=args.verbose)
+    log.info("Session log: %s", args.log_file)
+    return run_automation(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

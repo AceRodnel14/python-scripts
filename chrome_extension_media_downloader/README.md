@@ -1,0 +1,158 @@
+# Instagram Auto-Downloaders (Media Downloader Chrome Extension)
+
+Playwright automation scripts for Linux / WSL that drive the **Media Downloader** Chrome extension in a visible Chrome window:
+
+- **`ig_auto.py`** *(interactive TUI launcher)* — Prompts for a URL (pre-filled from `.env`), detects which script applies (asking you to pick Posts / Reels / Highlights / Stories for a profile URL), lets you choose **Verbose** (50/50 vertical split of live `.log` + live `_summary.txt`) or **Silent** (full-width live `_summary.txt`), and runs the chosen script.
+- **`ig_stories_auto.py`** — Downloads available Instagram stories (from the home tray, a user profile, or a direct `/stories/...` URL), pausing/resuming each slide until `"Date set."` appears.
+- **`ig_posts_auto.py`** — Downloads all posts/media on an Instagram profile (`https://www.instagram.com/<user>/`) row-by-row (supports 3–5+ columns and partial final rows), waiting a randomized 5–30 second delay between posts and a randomized 5–10 whole-minute delay between rows until the last row finishes.
+- **`ig_reels_auto.py`** — Downloads all reels on an Instagram profile's Reels tab row-by-row (accepts either `https://www.instagram.com/<user>/`—automatically appending `/reels/`—or `https://www.instagram.com/<user>/reels/`) with the same randomized 5–30s per-reel and 5–10m per-row delays.
+- **`ig_highlights_auto.py`** — Downloads all highlights on an Instagram profile (`https://www.instagram.com/<user>/`, dynamically discovering all highlights via the carousel) or a single highlight (`https://www.instagram.com/stories/highlights/<id>/`), pausing/resuming each slide until `"Date set."` appears.
+
+All four scripts share the same `.env` file (`URL`, `DISCORD_WEBHOOK_URL`, `CHROME_PROFILE_DIR`), overwrite their own `.log` and `_summary.txt` files each run (updated atomically after every download), and send optional Discord webhook notifications on completion, warnings, media-count mismatches, download failures, stuck downloads, login redirects, or page/network errors.
+
+---
+
+## Prerequisites & Setup (Linux / WSL)
+
+### 1. Install `uv` (and Python)
+
+`uv` reads the inline `# /// script` header in each script, automatically downloads Python 3.11+ if needed, and installs `playwright==1.64.1` in an isolated cache—no manual virtualenv or `pip install` required.
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Restart your shell (or `source ~/.local/bin/env`), then verify:
+
+```bash
+uv --version
+```
+
+### 2. Google Chrome, Instagram Login & Media Downloader
+
+All scripts drive a visible **Google Chrome** instance (`google-chrome`, via WSLg or a Linux desktop display) with a dedicated profile directory (`~/.mediadownloader-chrome-profile`) so your everyday browser stays separate.
+
+1. Make sure `google-chrome` is installed and on `PATH`.
+2. First-time profile setup (skip if already done):
+   - Launch Chrome with that profile (or run a script once—if Instagram redirects to login, log in manually in that window).
+   - In `chrome://extensions`, enable **Developer mode** and **Load unpacked** → `media-downloader/`.
+   - *(Optional)* Install the exiftool native helper so post dates are written into downloaded files.
+
+> **Note:** If Chrome is already open with the same `--profile-dir` *without* `--remote-debugging-port=9222`, close it first so the script can launch it with CDP enabled.
+
+### 3. Configure `.env`
+
+Copy `.env.sample` to `.env` in this folder:
+
+```bash
+cp chrome_extension_media_downloader/.env.sample chrome_extension_media_downloader/.env
+```
+
+Edit `.env`:
+
+```dotenv
+URL=
+DISCORD_WEBHOOK_URL=
+CHROME_PROFILE_DIR=~/.mediadownloader-chrome-profile
+EXTENSION_DIR=
+```
+
+CLI flags (`--url`, `--webhook-url`, `--profile-dir`) always take precedence over `.env`.
+
+---
+
+## Running `ig_auto.py` (Interactive TUI)
+
+```bash
+uv run chrome_extension_media_downloader/ig_auto.py
+
+# Or pre-fill a URL
+uv run chrome_extension_media_downloader/ig_auto.py --url https://www.instagram.com/<user>/
+```
+
+- **Verbose mode**: passes `--verbose` to the child script and splits the terminal 50/50 vertically — live `.log` on the left, live `_summary.txt` on the right.
+- **Silent mode**: shows a single full-width live view of `_summary.txt`.
+- Shortcuts: `s` stops the running script cleanly (`SIGINT`, flushing `Status: interrupted`), `r` starts a new run once finished, `q` quits.
+
+---
+
+## Running `ig_stories_auto.py`
+
+```bash
+# Dry run
+uv run chrome_extension_media_downloader/ig_stories_auto.py --dry-run
+
+# Real run (home story tray, or URL from .env)
+uv run chrome_extension_media_downloader/ig_stories_auto.py
+
+# Specific user's stories (overrides URL)
+uv run chrome_extension_media_downloader/ig_stories_auto.py --url https://www.instagram.com/<user>/
+```
+
+Key flags: `--url`, `--webhook-url`, `--profile-dir`, `--include-seen`, `--dry-run`, `--stuck-timeout` (default `300`s), `--log-file` (default `ig_stories_auto.log`), `--summary-file` (default `ig_stories_auto_summary.txt`), `--verbose`.
+
+---
+
+## Running `ig_posts_auto.py`
+
+```bash
+# Dry run (walks all rows, logs tile counts and would-be delays without clicking or sleeping)
+uv run chrome_extension_media_downloader/ig_posts_auto.py \
+  --url https://www.instagram.com/<user>/ --dry-run
+
+# Real run (randomized 5-30s between posts, 5-10 whole minutes between rows)
+uv run chrome_extension_media_downloader/ig_posts_auto.py \
+  --url https://www.instagram.com/<user>/
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--url <URL>` | Target profile URL, e.g. `https://www.instagram.com/<user>/` (overrides `URL` in `.env`) |
+| `--delay-min <min>` | Minimum randomized whole-minute delay between rows (default: `5`) |
+| `--delay-max <min>` | Maximum randomized whole-minute delay between rows (default: `10`) |
+| `--item-delay-min <sec>` | Minimum randomized whole-second delay between posts/reels in a row (default: `5`) |
+| `--item-delay-max <sec>` | Maximum randomized whole-second delay between posts/reels in a row (default: `30`) |
+| `--max-rows <N>` | Optional cap on the number of rows to process in this run |
+| `--dry-run` | Walk all rows and log actions without clicking download, sleeping, or posting to Discord |
+| `--webhook-url <URL>` | Override `DISCORD_WEBHOOK_URL` |
+| `--profile-dir <path>` | Override `CHROME_PROFILE_DIR` (default: `~/.mediadownloader-chrome-profile`) |
+| `--stuck-timeout <sec>` | Seconds to wait for a post's download toast before alerting Discord and exiting (default: `300`) |
+| `--log-file <path>` | Session log file, overwritten each run (default: `ig_posts_auto.log`) |
+| `--summary-file <path>` | Plain-text summary file, overwritten each run and updated after every download (default: `ig_posts_auto_summary.txt`) |
+| `--verbose` | Enable debug logging (also prints all browser console logs to the terminal) |
+
+---
+
+## Running `ig_reels_auto.py`
+
+Same flags and behavior as `ig_posts_auto.py`, targeting a profile's Reels tab. You can pass either a profile URL (`https://www.instagram.com/<user>/` — `/reels/` is appended automatically) or a direct `/reels/` URL. Default log: `ig_reels_auto.log`, default summary: `ig_reels_auto_summary.txt`:
+
+```bash
+# Dry run (passing a profile URL automatically opens /reels/)
+uv run chrome_extension_media_downloader/ig_reels_auto.py \
+  --url https://www.instagram.com/<user>/ --dry-run
+
+# Real run
+uv run chrome_extension_media_downloader/ig_reels_auto.py \
+  --url https://www.instagram.com/<user>/
+```
+
+---
+
+## Running `ig_highlights_auto.py`
+
+Accepts either a profile URL (downloads all highlights discovered on that profile) or a specific highlight URL (`/stories/highlights/<id>/`), with default log `ig_highlights_auto.log` and summary `ig_highlights_auto_summary.txt`:
+
+```bash
+# Dry run on all highlights of a profile
+uv run chrome_extension_media_downloader/ig_highlights_auto.py \
+  --url https://www.instagram.com/<user>/ --dry-run
+
+# Download all highlights of a profile
+uv run chrome_extension_media_downloader/ig_highlights_auto.py \
+  --url https://www.instagram.com/<user>/
+
+# Download one specific highlight
+uv run chrome_extension_media_downloader/ig_highlights_auto.py \
+  --url https://www.instagram.com/stories/highlights/<id>/
+```

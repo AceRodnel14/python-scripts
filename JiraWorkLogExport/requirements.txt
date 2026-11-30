@@ -1,6 +1,0 @@
-streamlit
-pandas
-matplotlib
-requests
-pytz
-python-dateutil
