@@ -74,7 +74,8 @@ uv run chrome_extension_media_downloader/ig_auto.py --url https://www.instagram.
 - **Verbose mode**: passes `--verbose` to the child script and splits the terminal 50/50 vertically — live `.log` on the left, live `_summary.txt` on the right.
 - **Silent mode**: shows a single full-width live view of `_summary.txt`.
 - **Copy to Clipboard**: both live panes include a **Copy Log to Clipboard** / **Copy Summary to Clipboard** button at the top for quick troubleshooting.
-- Shortcuts: `s` stops the running script cleanly (`SIGINT`, flushing `Status: interrupted`), `r` starts a new run once finished, `q` quits.
+- **Pause & Resume (Posts / Reels)**: press `p` (or click **Pause after row**) to finish the current row, save a per-profile checkpoint under `.state/`, and stop cleanly. Re-entering the same URL shows the saved checkpoint and resumes automatically (downloading any new posts at the top, retrying prior failures, and skipping already-downloaded items even if rows shifted); check **Start fresh** to clear and restart.
+- Shortcuts: `p` pauses Posts/Reels after the current row (`SIGUSR1`), `s` stops the running script cleanly (`SIGINT`, flushing `Status: interrupted`), `r` starts a new run once finished, `q` quits.
 
 ---
 
@@ -121,7 +122,11 @@ uv run chrome_extension_media_downloader/ig_posts_auto.py \
 | `--stuck-timeout <sec>` | Seconds to wait for a post's download toast before alerting Discord and exiting (default: `300`) |
 | `--log-file <path>` | Session log file, overwritten each run (default: `ig_posts_auto.log`) |
 | `--summary-file <path>` | Plain-text summary file, overwritten each run and updated after every download (default: `ig_posts_auto_summary.txt`) |
+| `--state-dir <path>` | Directory for per-profile pause/resume checkpoint files (default: `.state/`) |
+| `--fresh` | Ignore and clear any saved pause/resume checkpoint for this profile |
 | `--verbose` | Enable debug logging (also prints all browser console logs to the terminal) |
+
+To pause a CLI run cleanly after the current row, send `SIGUSR1` (`pkill -USR1 -f ig_posts_auto.py` or `kill -USR1 <pid>`). Re-running the same URL resumes automatically (clearing the checkpoint once the whole profile completes).
 
 ---
 

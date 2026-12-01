@@ -104,3 +104,329 @@ def test_check_media_downloader_extension_entries(module: Any) -> None:
     )
     assert ok
     assert "md1" in msg
+
+
+def test_story_fingerprint_changed() -> None:
+    fn = ig_stories_auto.story_fingerprint_changed
+    # Timestamp changed on same /stories/<user>/ URL
+    assert fn(
+        ("2026-11-30T07:05:03.000Z", "blob:https://www.instagram.com/a"),
+        ("2026-11-30T08:34:10.000Z", "blob:https://www.instagram.com/b"),
+    )
+    # Same second, different media src
+    assert fn(
+        ("2026-11-30T07:05:03.000Z", "https://cdn.example/1.jpg"),
+        ("2026-11-30T07:05:03.000Z", "https://cdn.example/2.jpg"),
+    )
+    # Initial buffering: media populates for the same slide -> not an advance
+    assert not fn(
+        ("2026-11-30T07:05:03.000Z", ""),
+        ("2026-11-30T07:05:03.000Z", "blob:https://www.instagram.com/a"),
+    )
+    # Transient empty media on same slide -> not an advance
+    assert not fn(
+        ("2026-11-30T07:05:03.000Z", "blob:https://www.instagram.com/a"),
+        ("2026-11-30T07:05:03.000Z", ""),
+    )
+    # Sponsored slide (no timestamp) -> normal slide and vice versa
+    assert fn(
+        ("", "https://cdn.example/ad.jpg"),
+        ("2026-11-30T09:00:00.000Z", "https://cdn.example/story.jpg"),
+    )
+    assert fn(
+        ("2026-11-30T09:00:00.000Z", "https://cdn.example/story.jpg"),
+        ("", "https://cdn.example/ad.jpg"),
+    )
+    # Transient empty DOM -> not an advance
+    assert not fn(("2026-11-30T07:05:03.000Z", "blob:a"), ("", ""))
+    # Identical slide -> not an advance
+    assert not fn(
+        ("2026-11-30T07:05:03.000Z", "blob:a"),
+        ("2026-11-30T07:05:03.000Z", "blob:a"),
+    )
+
+
+def test_wait_for_story_advance_detects_same_url_slide_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakePage:
+        url = "https://www.instagram.com/stories/example_user/"
+
+    page = FakePage()
+    fps = iter(
+        [
+            ("2026-11-30T07:05:03.000Z", "blob:https://www.instagram.com/1"),
+            ("2026-11-30T08:34:10.000Z", "blob:https://www.instagram.com/2"),
+        ]
+    )
+    monkeypatch.setattr(ig_stories_auto, "read_story_fingerprint", lambda _p: next(fps))
+
+    outcome, next_url = ig_stories_auto.wait_for_story_advance(
+        page,
+        current_url="https://www.instagram.com/stories/example_user/",
+        prev_fingerprint=(
+            "2026-11-30T07:05:03.000Z",
+            "blob:https://www.instagram.com/1",
+        ),
+        return_url_norm="https://www.instagram.com/",
+        timeout_s=2.0,
+        poll_s=0.01,
+    )
+    assert outcome == "next"
+    assert next_url == "https://www.instagram.com/stories/example_user/"
+
+
+def test_wait_for_story_advance_detects_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakePage:
+        url = "https://www.instagram.com/"
+
+    monkeypatch.setattr(ig_stories_auto, "read_story_fingerprint", lambda _p: ("", ""))
+    outcome, next_url = ig_stories_auto.wait_for_story_advance(
+        FakePage(),
+        current_url="https://www.instagram.com/stories/example_user/",
+        prev_fingerprint=("2026-11-30T07:05:03.000Z", "blob:a"),
+        return_url_norm="https://www.instagram.com/",
+        timeout_s=1.0,
+        poll_s=0.01,
+    )
+    assert outcome == "exited"
+    assert next_url == "https://www.instagram.com/"
+
+
+def test_pause_and_resume_story_idempotent_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = {"playback": "playing"}
+    events: list[str] = []
+
+    def fake_state(_page: Any) -> str:
+        return state["playback"]
+
+    def fake_click(_page: Any, label: str) -> bool:
+        events.append(f"click:{label}")
+        if label == "Pause":
+            state["playback"] = "paused"
+            return True
+        if label == "Play":
+            # Simulate SVG click failing to resume so Space fallback is exercised.
+            return True
+        return False
+
+    def fake_space(_page: Any) -> None:
+        events.append("space")
+        state["playback"] = "playing" if state["playback"] == "paused" else "paused"
+
+    monkeypatch.setattr(ig_stories_auto, "read_story_playback_state", fake_state)
+    monkeypatch.setattr(ig_stories_auto, "_click_visible_svg_control", fake_click)
+    monkeypatch.setattr(
+        ig_stories_auto, "_click_visible_svg_control_js", lambda _p, _l: False
+    )
+    monkeypatch.setattr(ig_stories_auto, "press_space", fake_space)
+    monkeypatch.setattr(
+        ig_stories_auto,
+        "_wait_for_playback_state",
+        lambda _p, expected, **_kw: state["playback"] == expected,
+    )
+
+    assert ig_stories_auto.pause_story(object()) is True
+    assert state["playback"] == "paused"
+    # Second pause is a no-op because already paused
+    assert ig_stories_auto.pause_story(object()) is True
+    assert events == ["click:Pause"]
+
+    # Resume tries Play click first, sees still paused, then falls back to Space
+    assert ig_stories_auto.resume_story(object()) is True
+    assert state["playback"] == "playing"
+    assert events == ["click:Pause", "click:Play", "space"]
+    # Second resume is a no-op because already playing
+    assert ig_stories_auto.resume_story(object()) is True
+    assert events == ["click:Pause", "click:Play", "space"]
+
+
+@pytest.mark.parametrize("module", [ig_posts_auto, ig_reels_auto])
+def test_checkpoint_save_load_and_clear(tmp_path: Path, module: Any) -> None:
+    cp_path = module.checkpoint_path_for(tmp_path, "Example.User")
+    assert module.load_checkpoint(cp_path) is None
+
+    payload = {
+        "version": 1,
+        "username": "Example.User",
+        "status": "paused",
+        "completed_codes": ["A1", "B2"],
+        "failed_codes": ["F3"],
+    }
+    module.save_checkpoint(cp_path, payload)
+    loaded = module.load_checkpoint(cp_path)
+    assert loaded is not None
+    assert loaded["completed_codes"] == ["A1", "B2"]
+    assert loaded["failed_codes"] == ["F3"]
+
+    module.clear_checkpoint(cp_path)
+    assert module.load_checkpoint(cp_path) is None
+
+
+@pytest.mark.parametrize("module", [ig_posts_auto, ig_reels_auto])
+def test_classify_resumed_tile_handles_new_shifted_and_retry(module: Any) -> None:
+    # Grid after pause: NEW1 was posted, shifting A..F; F is now first in row 3,
+    # followed by G and H; F_BAD failed previously and should retry.
+    visible = ["NEW1", "A", "B", "C", "F_BAD", "D", "E", "F", "G", "H"]
+    resumed = {"A", "B", "C", "D", "E", "F"}
+    prev_failed = {"F_BAD"}
+
+    tag, passed = module.classify_resumed_tile(
+        "NEW1", visible, resumed, prev_failed, False
+    )
+    assert (tag, passed) == ("NEW", False)
+
+    tag, passed = module.classify_resumed_tile(
+        "F_BAD", visible, resumed, prev_failed, False
+    )
+    assert (tag, passed) == ("RETRY", False)
+
+    tag, passed = module.classify_resumed_tile(
+        "G", visible, resumed, prev_failed, False
+    )
+    assert (tag, passed) == ("", True)
+
+    tag, passed = module.classify_resumed_tile("H", visible, resumed, prev_failed, True)
+    assert (tag, passed) == ("", True)
+
+
+def test_write_posts_summary_cumulative_resume_markers(tmp_path: Path) -> None:
+    summary_file = tmp_path / "summary.txt"
+    ig_posts_auto.write_posts_summary(
+        summary_file,
+        status="running",
+        username="demo",
+        profile_url="https://www.instagram.com/demo/",
+        rows_completed=2,
+        saved_posts=3,
+        total_saved_media=4,
+        total_expected_media=4,
+        warnings_count=0,
+        errors_count=0,
+        mismatches_count=0,
+        records=[
+            {
+                "row": 1,
+                "col": 1,
+                "url": "https://www.instagram.com/p/A/",
+                "status": "ok",
+                "saved": 1,
+                "expected": 1,
+                "mismatch": False,
+                "detail": "",
+            },
+            {
+                "kind": "resume_marker",
+                "resumed_at": "2026-12-01 12:30:00",
+                "skipped_count": 1,
+            },
+            {
+                "row": 2,
+                "col": 1,
+                "url": "https://www.instagram.com/p/NEW1/",
+                "status": "ok",
+                "tag": "NEW",
+                "saved": 2,
+                "expected": 2,
+                "mismatch": False,
+                "detail": "",
+            },
+            {
+                "row": 2,
+                "col": 2,
+                "url": "https://www.instagram.com/p/BAD1/",
+                "status": "ok",
+                "tag": "RETRY",
+                "saved": 1,
+                "expected": 1,
+                "mismatch": False,
+                "detail": "",
+            },
+        ],
+        resumed_history=[
+            {"resumed_at": "2026-12-01 12:30:00", "skipped_count": 1},
+        ],
+        new_posts_count=1,
+    )
+    text = summary_file.read_text(encoding="utf-8")
+    assert "Resumed at: 2026-12-01 12:30:00" in text
+    assert "1 new post(s) found" in text
+    assert (
+        "--- Resumed at 2026-12-01 12:30:00 (skipped 1 previously downloaded) ---"
+        in text
+    )
+    assert "[ok] [NEW]" in text
+    assert "[ok] [RETRY]" in text
+
+
+@pytest.mark.parametrize("module", [ig_posts_auto, ig_reels_auto])
+def test_sleep_interruptible_stops_on_pause_check(module: Any) -> None:
+    assert module.sleep_interruptible(30.0, stop_check=lambda: True) is True
+    assert module.sleep_interruptible(0.0, stop_check=lambda: False) is False
+
+
+def test_ig_auto_shows_checkpoint_banner_and_fresh_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("URL", raising=False)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("URL=\n", encoding="utf-8")
+    state_dir = tmp_path / ".state"
+    ig_posts_auto.save_checkpoint(
+        ig_posts_auto.checkpoint_path_for(state_dir, "demo_user"),
+        {
+            "version": 1,
+            "kind": "posts",
+            "username": "demo_user",
+            "url": "https://www.instagram.com/demo_user/",
+            "status": "paused",
+            "updated_at": "2026-12-01T12:20:00+08:00",
+            "completed_codes": ["A", "B", "C"],
+            "failed_codes": ["D"],
+        },
+    )
+
+    async def scenario() -> None:
+        app = ig_auto.IgAutoApp(
+            initial_url="https://www.instagram.com/demo_user/",
+            env_file=empty_env,
+            state_dir=state_dir,
+        )
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            banner = app.query_one("#checkpoint-info")
+            fresh_cb = app.query_one("#fresh-cb")
+            assert not banner.has_class("hidden")
+            assert not fresh_cb.has_class("hidden")
+
+            # Switching to another profile without a checkpoint hides the banner
+            app.query_one(
+                "#url-input", Input
+            ).value = "https://www.instagram.com/other_user/"
+            await pilot.pause()
+            assert banner.has_class("hidden")
+            assert fresh_cb.has_class("hidden")
+
+    asyncio.run(scenario())
+
+    cmd_fresh = ig_auto.build_child_command(
+        ig_auto.ACTIONS["posts"],
+        url="https://www.instagram.com/demo_user/",
+        env_file=empty_env,
+        verbose=True,
+        dry_run=False,
+        fresh=True,
+    )
+    assert "--fresh" in cmd_fresh
+
+    cmd_stories = ig_auto.build_child_command(
+        ig_auto.ACTIONS["stories"],
+        url="https://www.instagram.com/",
+        env_file=empty_env,
+        verbose=False,
+        dry_run=False,
+        fresh=True,
+    )
+    assert "--fresh" not in cmd_stories

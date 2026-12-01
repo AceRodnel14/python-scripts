@@ -52,10 +52,6 @@ PROFILE_AVATAR_SELECTOR = 'header img[alt*="profile picture"]'
 VIEW_STORY_SELECTOR = (
     'button:has-text("View story"), div[role="button"]:has-text("View story")'
 )
-PROFILE_AVATAR_SELECTOR = 'header img[alt*="profile picture"]'
-VIEW_STORY_SELECTOR = (
-    'button:has-text("View story"), div[role="button"]:has-text("View story")'
-)
 TOAST_Z_INDEX = "2147483000"
 
 LOGIN_RE = re.compile(r"/(accounts/login|challenge|login)\b", re.IGNORECASE)
@@ -525,6 +521,239 @@ def press_space(page: Any) -> None:
     page.keyboard.press("Space")
 
 
+def read_story_playback_state(page: Any) -> str:
+    """Return 'playing', 'paused', or 'unknown' based on the visible story control icon."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        state = page.evaluate(
+            """() => {
+                const isVisible = (el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const hasPlay = [...document.querySelectorAll('svg[aria-label="Play"]')].some(isVisible);
+                const hasPause = [...document.querySelectorAll('svg[aria-label="Pause"]')].some(isVisible);
+                if (hasPlay && !hasPause) return "paused";
+                if (hasPause && !hasPlay) return "playing";
+                if (hasPlay) return "paused";
+                if (hasPause) return "playing";
+                return "unknown";
+            }"""
+        )
+        return state if isinstance(state, str) else "unknown"
+    except PlaywrightError:
+        log.debug("Failed to read story playback state", exc_info=True)
+        return "unknown"
+
+
+def _click_visible_svg_control(page: Any, aria_label: str) -> bool:
+    """Click the first visible SVG control with the given aria-label."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    loc = page.locator(f'svg[aria-label="{aria_label}"]')
+    try:
+        count = loc.count()
+        for idx in range(count):
+            item = loc.nth(idx)
+            if item.is_visible():
+                item.click(timeout=3000)
+                return True
+    except PlaywrightError:
+        log.debug("Click on %s icon failed", aria_label, exc_info=True)
+    return False
+
+
+def _click_visible_svg_control_js(page: Any, aria_label: str) -> bool:
+    """Fallback DOM click on the visible SVG control's clickable button ancestor."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        return bool(
+            page.evaluate(
+                """(label) => {
+                    for (const el of document.querySelectorAll(`svg[aria-label="${label}"]`)) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {
+                            const target = el.closest('[role="button"], button') || el;
+                            target.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }""",
+                aria_label,
+            )
+        )
+    except PlaywrightError:
+        log.debug("JS click on %s icon failed", aria_label, exc_info=True)
+        return False
+
+
+def _wait_for_playback_state(
+    page: Any, expected: str, timeout_s: float = 0.8, poll_s: float = 0.1
+) -> bool:
+    """Poll briefly until the story playback state matches expected."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if read_story_playback_state(page) == expected:
+            return True
+        time.sleep(poll_s)
+    return read_story_playback_state(page) == expected
+
+
+def pause_story(page: Any) -> bool:
+    """Pause the current story idempotently via Pause button (fallback: Space)."""
+    if read_story_playback_state(page) == "paused":
+        return True
+    if _click_visible_svg_control(page, "Pause") and _wait_for_playback_state(
+        page, "paused"
+    ):
+        return True
+    press_space(page)
+    if _wait_for_playback_state(page, "paused"):
+        return True
+    if _click_visible_svg_control_js(page, "Pause") and _wait_for_playback_state(
+        page, "paused"
+    ):
+        return True
+    return read_story_playback_state(page) == "paused"
+
+
+def resume_story(page: Any) -> bool:
+    """Resume the current story idempotently via Play button (fallback: Space)."""
+    if read_story_playback_state(page) == "playing":
+        return True
+    if _click_visible_svg_control(page, "Play") and _wait_for_playback_state(
+        page, "playing"
+    ):
+        return True
+    press_space(page)
+    if _wait_for_playback_state(page, "playing"):
+        return True
+    if _click_visible_svg_control_js(page, "Play") and _wait_for_playback_state(
+        page, "playing"
+    ):
+        return True
+    return read_story_playback_state(page) == "playing"
+
+
+def read_story_fingerprint(page: Any) -> tuple[str, str]:
+    """Return (time_datetime, active_media_src) for the active center story slide.
+
+    Filters out hidden 0x0 background feed elements and side preview cards so
+    slide transitions are detected even when Instagram keeps the URL at
+    /stories/<user>/ without a story ID across consecutive slides.
+    """
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        raw = page.evaluate(
+            """() => {
+                const vw = window.innerWidth || 1;
+                const candidates = [];
+                for (const v of document.querySelectorAll("video")) {
+                    const r = v.getBoundingClientRect();
+                    const src = v.currentSrc || v.src || "";
+                    if (r.width > 200 && r.height > 200 && src) {
+                        candidates.push({
+                            src,
+                            area: r.width * r.height,
+                            cx: r.x + r.width / 2,
+                        });
+                    }
+                }
+                for (const img of document.querySelectorAll("img")) {
+                    const r = img.getBoundingClientRect();
+                    const src = img.currentSrc || img.src || "";
+                    if (r.width > 250 && r.height > 250 && src) {
+                        candidates.push({
+                            src,
+                            area: r.width * r.height,
+                            cx: r.x + r.width / 2,
+                        });
+                    }
+                }
+                candidates.sort(
+                    (a, b) =>
+                        (b.area - a.area) ||
+                        (Math.abs(a.cx - vw / 2) - Math.abs(b.cx - vw / 2))
+                );
+                const media = candidates.length ? candidates[0].src : "";
+
+                const times = [...document.querySelectorAll("time")]
+                    .map((t) => {
+                        const r = t.getBoundingClientRect();
+                        return {
+                            dt: t.getAttribute("datetime") || "",
+                            x: r.x,
+                            y: r.y,
+                            w: r.width,
+                            h: r.height,
+                        };
+                    })
+                    .filter((t) => t.w > 0 && t.h > 0 && t.y < 150 && t.dt);
+                times.sort(
+                    (a, b) =>
+                        Math.abs(a.x + a.w / 2 - vw / 2) -
+                        Math.abs(b.x + b.w / 2 - vw / 2)
+                );
+                const dt = times.length ? times[0].dt : "";
+                return { dt, media };
+            }"""
+        )
+        return (raw.get("dt", ""), raw.get("media", "")) if raw else ("", "")
+    except PlaywrightError:
+        log.debug("Failed to read story fingerprint", exc_info=True)
+        return ("", "")
+
+
+def story_fingerprint_changed(
+    prev_fp: tuple[str, str], now_fp: tuple[str, str]
+) -> bool:
+    """Return True when the active story slide's timestamp or media src has changed."""
+    prev_dt, prev_media = prev_fp
+    now_dt, now_media = now_fp
+    if not now_dt and not now_media:
+        return False
+    if prev_dt and now_dt:
+        if now_dt != prev_dt:
+            return True
+        return bool(prev_media and now_media and now_media != prev_media)
+    if prev_media and now_media and now_media != prev_media:
+        return True
+    if not prev_dt and now_dt and (not prev_media or now_media != prev_media):
+        return True
+    return False
+
+
+def wait_for_story_advance(
+    page: Any,
+    current_url: str,
+    prev_fingerprint: tuple[str, str],
+    return_url_norm: str | None,
+    timeout_s: float,
+    poll_s: float = 0.35,
+) -> tuple[str, str]:
+    """Wait until the story advances ('next'), exits the viewer ('exited'), or times out ('timeout')."""
+    current_norm = normalize_url(current_url)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        now_url = page.url
+        now_norm = normalize_url(now_url)
+        if classify_url(now_url) != "story" or (
+            return_url_norm is not None and now_norm == return_url_norm
+        ):
+            return "exited", now_url
+        if now_norm != current_norm:
+            return "next", now_url
+        now_fp = read_story_fingerprint(page)
+        if story_fingerprint_changed(prev_fingerprint, now_fp):
+            return "next", now_url
+        time.sleep(poll_s)
+    return "timeout", page.url
+
+
 def wait_for_download_complete(
     page: Any,
     prev_toast_text: str,
@@ -883,7 +1112,6 @@ def run_automation(args: argparse.Namespace) -> int:
                     notify(summary)
                     return 1 if (errors or has_mismatch) else 0
 
-                log.info("Processing story: %s", current_url)
                 btn = page.locator(STORY_BTN_SELECTOR).first
                 try:
                     btn.wait_for(state="visible", timeout=15000)
@@ -900,6 +1128,26 @@ def run_automation(args: argparse.Namespace) -> int:
                     log.error(msg)
                     notify(msg)
                     return 1
+
+                # Refresh current_url and capture active slide fingerprint (dt, media_src)
+                # so slide transitions are detected even when the URL stays /stories/<user>/.
+                # Wait briefly for <time datetime> to hydrate (sponsored stories may omit it).
+                current_url = page.url
+                slide_fp = read_story_fingerprint(page)
+                fp_deadline = time.monotonic() + 2.0
+                while not slide_fp[0] and time.monotonic() < fp_deadline:
+                    time.sleep(0.2)
+                    slide_fp = read_story_fingerprint(page)
+                if slide_fp == ("", ""):
+                    fp_deadline = time.monotonic() + 1.5
+                    while slide_fp == ("", "") and time.monotonic() < fp_deadline:
+                        time.sleep(0.2)
+                        slide_fp = read_story_fingerprint(page)
+
+                if slide_fp[0]:
+                    log.info("Processing story: %s (ts=%s)", current_url, slide_fp[0])
+                else:
+                    log.info("Processing story: %s", current_url)
 
                 story_user = extract_story_username(current_url)
                 if args.dry_run:
@@ -927,10 +1175,15 @@ def run_automation(args: argparse.Namespace) -> int:
 
                     # 1. Click Media Downloader download button
                     btn.click()
-                    # 2. Pause playback with Space (after blurring the button)
+                    # 2. Pause playback idempotently via Pause button (fallback: Space)
                     time.sleep(0.15)
-                    press_space(page)
-                    log.info("Clicked download and paused story")
+                    paused = pause_story(page)
+                    if paused:
+                        log.info("Clicked download and paused story")
+                    else:
+                        log.warning(
+                            "Clicked download but could not confirm story paused"
+                        )
 
                     # 3. Wait for toast confirming save + date set (or warning/error)
                     toast, progress_expected = wait_for_download_complete(
@@ -993,19 +1246,36 @@ def run_automation(args: argparse.Namespace) -> int:
                     )
                     flush_summary("running")
 
-                    # 4. Resume playback with Space
-                    press_space(page)
-                    log.info("Resumed story; waiting for URL change")
+                    # Refresh fingerprint while still paused so any initial slide
+                    # hydration doesn't look like a slide advance right after resume.
+                    if paused:
+                        post_fp = read_story_fingerprint(page)
+                        if post_fp != ("", ""):
+                            slide_fp = post_fp
+                        current_url = page.url
 
-                # 5. Wait for URL to advance (or return to start/home)
-                next_url = wait_for_url_change(
-                    page, current_url, timeout_s=args.stuck_timeout
+                    # 4. Resume playback idempotently via Play button (fallback: Space)
+                    resumed = resume_story(page)
+                    if resumed:
+                        log.info("Resumed story; waiting for next story")
+                    else:
+                        log.warning(
+                            "Could not confirm story resumed; waiting for next story"
+                        )
+
+                # 5. Wait for story to advance (URL or slide fingerprint) or exit viewer
+                outcome, _next_url = wait_for_story_advance(
+                    page,
+                    current_url,
+                    slide_fp,
+                    return_url_norm,
+                    timeout_s=args.stuck_timeout,
                 )
-                if next_url is None:
+                if outcome == "timeout":
                     page_err = read_page_error(page)
                     detail = f" ({page_err})" if page_err else ""
                     msg = (
-                        f"⚠️ Instagram story URL has not changed for {int(args.stuck_timeout)}s "
+                        f"⚠️ Instagram story did not advance for {int(args.stuck_timeout)}s "
                         f"(stuck on {current_url}{detail}). Please check manually."
                     )
                     flush_summary("error", note=msg)

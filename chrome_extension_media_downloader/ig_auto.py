@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -35,7 +36,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from textual.app import App, ComposeResult
 from textual.binding import BindingType
@@ -55,8 +56,10 @@ from textual.widgets import (
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ENV_FILE = SCRIPT_DIR / ".env"
+DEFAULT_STATE_DIR = SCRIPT_DIR / ".state"
 DEFAULT_PROFILE_DIR = Path.home() / ".mediadownloader-chrome-profile"
 DEFAULT_URL = "https://instagram.com"
+PAUSABLE_ACTIONS = frozenset({"posts", "reels"})
 
 LOGIN_RE = re.compile(r"/(accounts/login|challenge|login)\b", re.IGNORECASE)
 RESERVED_PATHS = frozenset(
@@ -250,6 +253,41 @@ def load_dotenv_dict(path: Path) -> dict[str, str]:
     return loaded
 
 
+def extract_username_for_checkpoint(url: str) -> str | None:
+    """Return the Instagram username for a profile or /reels/ URL, if any."""
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    if "instagram.com" not in parsed.netloc.lower():
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if not parts or parts[0].lower() in RESERVED_PATHS:
+        return None
+    if len(parts) == 1 or (len(parts) == 2 and parts[1].lower() == "reels"):
+        return parts[0]
+    return None
+
+
+def inspect_checkpoint(
+    action_key: str | None, url: str, state_dir: Path = DEFAULT_STATE_DIR
+) -> dict[str, Any] | None:
+    """Return checkpoint metadata if a saved pause/resume checkpoint exists."""
+    if action_key not in PAUSABLE_ACTIONS:
+        return None
+    username = extract_username_for_checkpoint(url)
+    if not username:
+        return None
+    safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", username.lower())
+    cp_path = state_dir / f"{action_key}_{safe_user}.json"
+    if not cp_path.is_file():
+        return None
+    try:
+        data = json.loads(cp_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("completed_codes"), list):
+        return None
+    return data
+
+
 def build_child_command(
     action: ActionSpec,
     *,
@@ -257,6 +295,7 @@ def build_child_command(
     env_file: Path,
     verbose: bool,
     dry_run: bool,
+    fresh: bool = False,
 ) -> list[str]:
     """Build the `uv run` command for the selected ig_*_auto.py script."""
     cmd = [
@@ -272,6 +311,8 @@ def build_child_command(
         cmd.append("--verbose")
     if dry_run:
         cmd.append("--dry-run")
+    if fresh and action.key in PAUSABLE_ACTIONS:
+        cmd.append("--fresh")
     return cmd
 
 
@@ -300,6 +341,12 @@ class IgAutoApp(App[int]):
     #detection-msg.error {
         border: round $error;
         color: $error;
+    }
+    #checkpoint-info {
+        margin: 0 0 1 0;
+        padding: 0 1;
+        border: round $warning;
+        color: $warning;
     }
     #action-group {
         height: auto;
@@ -374,6 +421,7 @@ class IgAutoApp(App[int]):
 
     BINDINGS: ClassVar[list[BindingType]] = [
         ("q", "quit_app", "Quit"),
+        ("p", "pause_run", "Pause"),
         ("s", "stop_run", "Stop"),
         ("r", "new_run", "New Run"),
     ]
@@ -383,9 +431,12 @@ class IgAutoApp(App[int]):
         *,
         initial_url: str = "",
         env_file: Path = DEFAULT_ENV_FILE,
+        state_dir: Path = DEFAULT_STATE_DIR,
     ) -> None:
         super().__init__()
         self.env_file = env_file
+        self.state_dir = state_dir
+        self.pause_requested: bool = False
         self.env_values = load_dotenv_dict(env_file)
         self.initial_url = (
             initial_url.strip()
@@ -436,6 +487,7 @@ class IgAutoApp(App[int]):
                 id="url-input",
             )
             yield Static(self.current_detection.message, id="detection-msg")
+            yield Static("", id="checkpoint-info", classes="hidden")
 
             with Vertical(id="action-group"):
                 yield Label("Choose action for this profile", classes="section-title")
@@ -446,6 +498,12 @@ class IgAutoApp(App[int]):
                     yield RadioButton(ACTIONS["reels"].label, id="act-reels")
                     yield RadioButton(ACTIONS["highlights"].label, id="act-highlights")
                     yield RadioButton(ACTIONS["stories"].label, id="act-stories")
+
+            yield Checkbox(
+                "Start fresh (ignore saved checkpoint for this profile)",
+                id="fresh-cb",
+                classes="hidden",
+            )
 
             yield Label("Output mode", classes="section-title")
             with Horizontal(id="mode-row"):
@@ -472,6 +530,12 @@ class IgAutoApp(App[int]):
         with Vertical(id="run-view", classes="hidden"):
             yield Static("Ready.", id="run-status")
             with Horizontal(id="run-controls"):
+                yield Button(
+                    "Pause after row (p)",
+                    variant="warning",
+                    id="pause-btn",
+                    classes="hidden",
+                )
                 yield Button("Stop (s)", variant="error", id="stop-btn")
                 yield Button(
                     "New Run (r)", variant="primary", id="new-run-btn", disabled=True
@@ -538,6 +602,33 @@ class IgAutoApp(App[int]):
 
         start_btn = self.query_one("#start-btn", Button)
         start_btn.disabled = self.selected_action_key is None
+        self._refresh_checkpoint_banner(effective_url)
+
+    def _refresh_checkpoint_banner(self, effective_url: str) -> None:
+        cp = inspect_checkpoint(
+            self.selected_action_key, effective_url, state_dir=self.state_dir
+        )
+        banner = self.query_one("#checkpoint-info", Static)
+        fresh_cb = self.query_one("#fresh-cb", Checkbox)
+        if cp is None:
+            banner.update("")
+            banner.add_class("hidden")
+            fresh_cb.value = False
+            fresh_cb.add_class("hidden")
+            return
+        completed_n = len(cp.get("completed_codes", []))
+        failed_n = len(cp.get("failed_codes", []))
+        status = cp.get("status", "paused")
+        updated = cp.get("updated_at", "")
+        noun = "reel(s)" if self.selected_action_key == "reels" else "post(s)"
+        retry_note = f", {failed_n} failed to retry" if failed_n else ""
+        when_note = f" on {updated}" if updated else ""
+        banner.update(
+            f"Saved checkpoint ({status}{when_note}): {completed_n} {noun} already downloaded"
+            f"{retry_note} — will resume automatically."
+        )
+        banner.remove_class("hidden")
+        fresh_cb.remove_class("hidden")
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "url-input":
@@ -546,6 +637,8 @@ class IgAutoApp(App[int]):
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         if event.radio_set.id == "action-set" and event.pressed.id:
             self.selected_action_key = event.pressed.id.removeprefix("act-")
+            raw_url = self.query_one("#url-input", Input).value
+            self._refresh_checkpoint_banner(resolve_effective_url(raw_url))
 
     def _copy_pane_text(self, label: str, text: str) -> None:
         if not text.strip():
@@ -562,6 +655,8 @@ class IgAutoApp(App[int]):
         btn_id = event.button.id
         if btn_id == "start-btn":
             await self._start_selected_run()
+        elif btn_id == "pause-btn":
+            await self.action_pause_run()
         elif btn_id == "stop-btn":
             await self.action_stop_run()
         elif btn_id == "new-run-btn":
@@ -589,9 +684,12 @@ class IgAutoApp(App[int]):
             and mode_set.pressed_button.id == "mode-verbose"
         )
         dry_run = self.query_one("#dry-run-cb", Checkbox).value
+        fresh_cb = self.query_one("#fresh-cb", Checkbox)
+        fresh = (not fresh_cb.has_class("hidden")) and fresh_cb.value
 
         self.active_action = action
         self.active_verbose = verbose
+        self.pause_requested = False
         self.run_started_at = time.monotonic()
         self.log_offset = 0
         self.log_text_chunks = []
@@ -612,6 +710,10 @@ class IgAutoApp(App[int]):
         self.query_one("#summary-content", Static).update(
             f"Starting {action.script_name}..."
         )
+        pause_btn = self.query_one("#pause-btn", Button)
+        is_pausable = action.key in PAUSABLE_ACTIONS and hasattr(signal, "SIGUSR1")
+        pause_btn.set_class(not is_pausable, "hidden")
+        pause_btn.disabled = not is_pausable
         self.query_one("#stop-btn", Button).disabled = False
         self.query_one("#new-run-btn", Button).disabled = True
 
@@ -621,11 +723,13 @@ class IgAutoApp(App[int]):
             env_file=self.env_file,
             verbose=verbose,
             dry_run=dry_run,
+            fresh=fresh,
         )
         mode_label = "verbose" if verbose else "silent"
         dry_label = " [dry-run]" if dry_run else ""
+        fresh_label = " [fresh]" if fresh else ""
         self.query_one("#run-status", Static).update(
-            f"Running {action.script_name} ({mode_label}{dry_label}) — {url}"
+            f"Running {action.script_name} ({mode_label}{dry_label}{fresh_label}) — {url}"
         )
 
         # Clear stale log/summary read offsets before spawning
@@ -689,16 +793,41 @@ class IgAutoApp(App[int]):
             elapsed = int(time.monotonic() - self.run_started_at)
             if rc is not None:
                 self.exit_code = rc
-                status_text = f"Finished {self.active_action.script_name} — exit code {rc} ({elapsed}s)"
+                verb = "Paused" if self.pause_requested and rc == 0 else "Finished"
+                status_text = f"{verb} {self.active_action.script_name} — exit code {rc} ({elapsed}s)"
                 self.query_one("#run-status", Static).update(status_text)
+                self.query_one("#pause-btn", Button).disabled = True
                 self.query_one("#stop-btn", Button).disabled = True
                 self.query_one("#new-run-btn", Button).disabled = False
                 self.proc = None
             else:
                 mode_label = "verbose" if self.active_verbose else "silent"
-                self.query_one("#run-status", Static).update(
-                    f"Running {self.active_action.script_name} ({mode_label}) — {elapsed}s elapsed"
+                pause_suffix = (
+                    " — pausing after current row..." if self.pause_requested else ""
                 )
+                self.query_one("#run-status", Static).update(
+                    f"Running {self.active_action.script_name} ({mode_label}) — {elapsed}s elapsed{pause_suffix}"
+                )
+
+    async def action_pause_run(self) -> None:
+        if (
+            self.proc is None
+            or self.proc.returncode is not None
+            or self.active_action is None
+            or self.active_action.key not in PAUSABLE_ACTIONS
+            or not hasattr(signal, "SIGUSR1")
+            or self.pause_requested
+        ):
+            return
+        try:
+            os.killpg(self.proc.pid, signal.SIGUSR1)
+        except ProcessLookupError:
+            return
+        self.pause_requested = True
+        self.query_one("#pause-btn", Button).disabled = True
+        self.query_one("#run-status", Static).update(
+            "Pause requested — finishing current row and saving checkpoint..."
+        )
 
     async def action_stop_run(self) -> None:
         if self.proc is not None and self.proc.returncode is None:
@@ -714,8 +843,11 @@ class IgAutoApp(App[int]):
         if self.proc is not None and self.proc.returncode is None:
             return
         self.active_action = None
+        self.pause_requested = False
         self.query_one("#run-view").add_class("hidden")
         self.query_one("#setup-view").remove_class("hidden")
+        raw_url = self.query_one("#url-input", Input).value
+        self._refresh_detection(raw_url)
 
     async def action_quit_app(self) -> None:
         if self.proc is not None and self.proc.returncode is None:

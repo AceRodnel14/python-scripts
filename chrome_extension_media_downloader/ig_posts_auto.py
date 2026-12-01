@@ -29,13 +29,16 @@ import logging
 import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +51,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ENV_FILE = SCRIPT_DIR / ".env"
 DEFAULT_LOG_FILE = SCRIPT_DIR / "ig_posts_auto.log"
 DEFAULT_SUMMARY_FILE = SCRIPT_DIR / "ig_posts_auto_summary.txt"
+DEFAULT_STATE_DIR = SCRIPT_DIR / ".state"
 DEFAULT_PROFILE_DIR = Path.home() / ".mediadownloader-chrome-profile"
 DEFAULT_EXT_DIR = SCRIPT_DIR.parent
 
@@ -266,6 +270,70 @@ def parse_toast_counts(
     return 0, progress_expected or 0
 
 
+def checkpoint_path_for(state_dir: Path, username: str) -> Path:
+    """Return the per-profile JSON checkpoint path for posts."""
+    safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", username.lower())
+    return state_dir / f"posts_{safe_user}.json"
+
+
+def load_checkpoint(path: Path) -> dict[str, Any] | None:
+    """Load an existing posts checkpoint JSON, or return None if absent/invalid."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        log.warning("Could not read checkpoint %s; starting fresh.", path)
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("completed_codes"), list):
+        return None
+    return data
+
+
+def save_checkpoint(path: Path, data: dict[str, Any]) -> None:
+    """Atomically persist the posts checkpoint JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    os.replace(tmp_path, path)
+
+
+def clear_checkpoint(path: Path) -> None:
+    """Remove a completed checkpoint file if it exists."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        log.debug("Could not delete checkpoint %s", path, exc_info=True)
+
+
+def classify_resumed_tile(
+    code: str,
+    visible_codes_in_order: list[str],
+    resumed_codes: set[str],
+    prev_failed_codes: set[str],
+    passed_resumed_block: bool,
+) -> tuple[str, bool]:
+    """Return (tag, updated_passed_resumed_block) for a tile during a resumed run.
+
+    Tags:
+      - 'RETRY': tile previously failed and is being retried on resume.
+      - 'NEW': tile appeared above the previously-downloaded block on resume.
+      - '': normal continuation past the pause point (or fresh run).
+    """
+    if code in prev_failed_codes:
+        return "RETRY", passed_resumed_block
+    if not resumed_codes or passed_resumed_block:
+        return "", passed_resumed_block
+    for visible_code in visible_codes_in_order:
+        if visible_code == code:
+            return "NEW", False
+        if visible_code in resumed_codes:
+            return "", True
+    return "", passed_resumed_block
+
+
 def write_posts_summary(
     summary_file: Path,
     *,
@@ -281,6 +349,8 @@ def write_posts_summary(
     mismatches_count: int,
     records: list[dict[str, Any]],
     note: str = "",
+    resumed_history: list[dict[str, Any]] | None = None,
+    new_posts_count: int = 0,
 ) -> None:
     """Atomically write the plain-text profile posts summary file."""
     summary_file.parent.mkdir(parents=True, exist_ok=True)
@@ -292,12 +362,28 @@ def write_posts_summary(
     lines = [
         f"Status: {status}",
         f"Profile: @{username} ({profile_url})",
-        f"Rows completed: {rows_completed}",
-        f"Total posts downloaded: {saved_posts}",
-        f"Total media expected: {total_expected_media}",
-        f"Total media downloaded: {total_saved_media} ({match_label})",
-        f"Warnings: {warnings_count} | Errors: {errors_count} | Mismatches: {mismatches_count}",
     ]
+    if resumed_history:
+        latest = resumed_history[-1]
+        resume_note = (
+            f"Resumed at: {latest.get('resumed_at', '?')} "
+            f"(skipped {latest.get('skipped_count', 0)} previously downloaded"
+        )
+        if new_posts_count > 0:
+            resume_note += f", {new_posts_count} new post(s) found"
+        if len(resumed_history) > 1:
+            resume_note += f", resume #{len(resumed_history)}"
+        resume_note += ")"
+        lines.append(resume_note)
+    lines.extend(
+        [
+            f"Rows completed: {rows_completed}",
+            f"Total posts downloaded: {saved_posts}",
+            f"Total media expected: {total_expected_media}",
+            f"Total media downloaded: {total_saved_media} ({match_label})",
+            f"Warnings: {warnings_count} | Errors: {errors_count} | Mismatches: {mismatches_count}",
+        ]
+    )
     if note:
         lines.append(f"Note: {note}")
     lines.append("")
@@ -306,10 +392,17 @@ def write_posts_summary(
         lines.append("  (none yet)")
     else:
         for rec in records:
+            if rec.get("kind") == "resume_marker":
+                lines.append(
+                    f"--- Resumed at {rec.get('resumed_at', '?')} "
+                    f"(skipped {rec.get('skipped_count', 0)} previously downloaded) ---"
+                )
+                continue
+            tag = f" [{rec['tag']}]" if rec.get("tag") else ""
             flag = " [MISMATCH]" if rec["mismatch"] else ""
             detail = f" — {rec['detail']}" if rec["detail"] else ""
             lines.append(
-                f"- Row {rec['row']}, Col {rec['col']}: {rec['url']} [{rec['status']}] "
+                f"- Row {rec['row']}, Col {rec['col']}: {rec['url']} [{rec['status']}]{tag} "
                 f"media: {rec['saved']}/{rec['expected']}{flag}{detail}"
             )
     tmp_path = summary_file.with_suffix(summary_file.suffix + ".tmp")
@@ -723,6 +816,9 @@ def scroll_for_more_tiles(
                 "() => window.scrollTo(0, document.documentElement.scrollHeight)"
             )
             last_scroll_at = time.monotonic()
+            # Keep scrolling while the page is actively growing (e.g. skipping
+            # many already-downloaded rows on resume).
+            deadline = time.monotonic() + wait_s
         elif time.monotonic() - last_scroll_at > 2.5:
             # One extra nudge in case the scroll observer needs a small delta.
             page.evaluate(
@@ -734,13 +830,20 @@ def scroll_for_more_tiles(
     return [t for t in read_visible_tiles(page) if t.code not in known_codes]
 
 
-def sleep_interruptible(seconds: float) -> None:
-    """Sleep in 1-second slices so Ctrl+C interrupts promptly."""
+def sleep_interruptible(
+    seconds: float, stop_check: Callable[[], bool] | None = None
+) -> bool:
+    """Sleep in 1-second slices so Ctrl+C or pause requests interrupt promptly.
+
+    Returns True if stopped early by stop_check, False if the full duration elapsed.
+    """
     end = time.monotonic() + seconds
     while True:
+        if stop_check is not None and stop_check():
+            return True
         remaining = end - time.monotonic()
         if remaining <= 0:
-            return
+            return False
         time.sleep(min(1.0, remaining))
 
 
@@ -801,16 +904,106 @@ def run_automation(args: argparse.Namespace) -> int:
         return 2
 
     started_at = time.monotonic()
-    processed_codes: set[str] = set()
+    cp_path = checkpoint_path_for(args.state_dir, username)
+    if args.fresh and not args.dry_run:
+        clear_checkpoint(cp_path)
+    checkpoint = None if args.fresh else load_checkpoint(cp_path)
+
+    completed_codes: set[str] = set()
+    resumed_codes: set[str] = set()
+    prev_failed_codes: set[str] = set()
+    failed_codes: set[str] = set()
     max_cols_seen = 0
     rows_completed = 0
     saved_posts = 0
     total_saved_media = 0
     total_expected_media = 0
+    new_posts_count = 0
     records: list[dict[str, Any]] = []
     warnings: list[str] = []
     errors: list[str] = []
     mismatches: list[str] = []
+    resumed_history: list[dict[str, Any]] = []
+    passed_resumed_block = False
+
+    if checkpoint is not None:
+        completed_codes = {
+            str(c) for c in checkpoint.get("completed_codes", []) if str(c)
+        }
+        resumed_codes = set(completed_codes)
+        prev_failed_codes = {
+            str(c)
+            for c in checkpoint.get("failed_codes", [])
+            if str(c) and str(c) not in completed_codes
+        }
+        failed_codes = set(prev_failed_codes)
+        rows_completed = int(checkpoint.get("rows_completed", 0))
+        saved_posts = int(checkpoint.get("saved_posts", len(completed_codes)))
+        total_saved_media = int(checkpoint.get("total_saved_media", 0))
+        total_expected_media = int(checkpoint.get("total_expected_media", 0))
+        new_posts_count = int(checkpoint.get("new_posts_count", 0))
+        records = list(checkpoint.get("records", []))
+        warnings = list(checkpoint.get("warnings", []))
+        errors = list(checkpoint.get("errors", []))
+        mismatches = list(checkpoint.get("mismatches", []))
+        resumed_history = list(checkpoint.get("resumed_history", []))
+        resumed_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        resume_entry = {
+            "resumed_at": resumed_at,
+            "skipped_count": len(resumed_codes),
+        }
+        resumed_history.append(resume_entry)
+        records.append({"kind": "resume_marker", **resume_entry})
+        log.info(
+            "Resuming @%s from checkpoint (%d completed post(s) will be skipped, %d failed post(s) will retry).",
+            username,
+            len(resumed_codes),
+            len(prev_failed_codes),
+        )
+
+    # Tracks all tiles already skipped or attempted during this session (including
+    # failures so the current run doesn't loop forever on a failing post).
+    processed_codes: set[str] = set(completed_codes)
+
+    pause_state = {"requested": False}
+    prev_usr1_handler = None
+    if hasattr(signal, "SIGUSR1"):
+
+        def _handle_pause_signal(_signum: int, _frame: Any) -> None:
+            if not pause_state["requested"]:
+                pause_state["requested"] = True
+                log.info(
+                    "Pause requested — will stop cleanly after finishing the current row."
+                )
+
+        prev_usr1_handler = signal.signal(signal.SIGUSR1, _handle_pause_signal)
+
+    def persist_checkpoint(status: str) -> None:
+        if args.dry_run:
+            return
+        save_checkpoint(
+            cp_path,
+            {
+                "version": 1,
+                "kind": "posts",
+                "username": username,
+                "url": profile_url,
+                "status": status,
+                "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "completed_codes": sorted(completed_codes),
+                "failed_codes": sorted(failed_codes),
+                "rows_completed": rows_completed,
+                "saved_posts": saved_posts,
+                "total_saved_media": total_saved_media,
+                "total_expected_media": total_expected_media,
+                "new_posts_count": new_posts_count,
+                "warnings": warnings,
+                "errors": errors,
+                "mismatches": mismatches,
+                "records": records,
+                "resumed_history": resumed_history,
+            },
+        )
 
     def flush_summary(status: str, note: str = "") -> None:
         write_posts_summary(
@@ -827,6 +1020,8 @@ def run_automation(args: argparse.Namespace) -> int:
             mismatches_count=len(mismatches),
             records=records,
             note=note,
+            resumed_history=resumed_history,
+            new_posts_count=new_posts_count,
         )
 
     flush_summary("running")
@@ -946,15 +1141,16 @@ def run_automation(args: argparse.Namespace) -> int:
                     notify(f"❌ {msg}")
                     return 1
 
-                unprocessed = [
-                    t for t in read_visible_tiles(page) if t.code not in processed_codes
-                ]
+                visible_now = read_visible_tiles(page)
+                unprocessed = [t for t in visible_now if t.code not in processed_codes]
                 if not unprocessed:
                     log.info("Scrolling to load more posts on @%s...", username)
                     unprocessed = scroll_for_more_tiles(page, processed_codes)
                     if not unprocessed:
                         break
+                    visible_now = read_visible_tiles(page)
 
+                visible_codes_in_order = [t.code for t in visible_now]
                 rows = group_tiles_into_rows(unprocessed)
                 for row in rows:
                     max_cols_seen = max(max_cols_seen, len(row))
@@ -975,10 +1171,10 @@ def run_automation(args: argparse.Namespace) -> int:
                         max_cols_seen,
                     )
                     if scroll_for_more_tiles(page, known_codes):
+                        visible_now = read_visible_tiles(page)
+                        visible_codes_in_order = [t.code for t in visible_now]
                         unprocessed = [
-                            t
-                            for t in read_visible_tiles(page)
-                            if t.code not in processed_codes
+                            t for t in visible_now if t.code not in processed_codes
                         ]
                         rows = group_tiles_into_rows(unprocessed)
                         for row in rows:
@@ -995,16 +1191,27 @@ def run_automation(args: argparse.Namespace) -> int:
 
                 for col_idx, tile in enumerate(current_row, start=1):
                     post_url = f"https://www.instagram.com{tile.href}"
+                    tile_tag, passed_resumed_block = classify_resumed_tile(
+                        tile.code,
+                        visible_codes_in_order,
+                        resumed_codes,
+                        prev_failed_codes,
+                        passed_resumed_block,
+                    )
+                    tag_prefix = f"[{tile_tag}] " if tile_tag else ""
                     log.info(
-                        "Row %d, Col %d/%d: %s",
+                        "Row %d, Col %d/%d: %s%s",
                         row_num,
                         col_idx,
                         len(current_row),
+                        tag_prefix,
                         post_url,
                     )
                     if args.dry_run:
                         log.info("[dry-run] Would click download for %s", post_url)
                         processed_codes.add(tile.code)
+                        if tile_tag == "NEW":
+                            new_posts_count += 1
                         saved_posts += 1
                         total_saved_media += 1
                         total_expected_media += 1
@@ -1014,6 +1221,7 @@ def run_automation(args: argparse.Namespace) -> int:
                                 "col": col_idx,
                                 "url": post_url,
                                 "status": "dry-run",
+                                "tag": tile_tag,
                                 "saved": 1,
                                 "expected": 1,
                                 "mismatch": False,
@@ -1039,6 +1247,8 @@ def run_automation(args: argparse.Namespace) -> int:
                             f"Download button not found on row {row_num}, col {col_idx} "
                             f"({post_url}){extra}. Check that Media Downloader is enabled."
                         )
+                        if completed_codes or failed_codes:
+                            persist_checkpoint("error")
                         flush_summary("error", note=msg)
                         log.error(msg)
                         notify(f"⚠️ {msg}")
@@ -1056,6 +1266,8 @@ def run_automation(args: argparse.Namespace) -> int:
                             f"Stuck waiting {int(args.stuck_timeout)}s for download completion "
                             f"on row {row_num}, col {col_idx} ({post_url}){extra}. Please check manually."
                         )
+                        if completed_codes or failed_codes:
+                            persist_checkpoint("error")
                         flush_summary("error", note=msg)
                         log.error(msg)
                         notify(f"⚠️ {msg}")
@@ -1072,18 +1284,27 @@ def run_automation(args: argparse.Namespace) -> int:
                     if toast.kind == "error":
                         log.error("Download error on %s: %s", post_url, toast.text)
                         errors.append(f"{post_url}: {toast.text}")
+                        failed_codes.add(tile.code)
                         item_status = "error"
                         item_detail = toast.text
                         notify(f"❌ Download failed on {post_url}: {toast.text}")
                     elif toast.kind == "warning":
                         log.warning("Download warning on %s: %s", post_url, toast.text)
                         warnings.append(f"{post_url}: {toast.text}")
+                        completed_codes.add(tile.code)
+                        failed_codes.discard(tile.code)
+                        if tile_tag == "NEW":
+                            new_posts_count += 1
                         saved_posts += 1
                         item_status = "warning"
                         item_detail = toast.text
                         notify(f"⚠️ Downloaded with warning on {post_url}: {toast.text}")
                     else:
                         log.info("Saved %s (%s)", post_url, toast.text)
+                        completed_codes.add(tile.code)
+                        failed_codes.discard(tile.code)
+                        if tile_tag == "NEW":
+                            new_posts_count += 1
                         saved_posts += 1
                         item_status = "ok"
                         item_detail = ""
@@ -1103,12 +1324,14 @@ def run_automation(args: argparse.Namespace) -> int:
                             "col": col_idx,
                             "url": post_url,
                             "status": item_status,
+                            "tag": tile_tag,
                             "saved": item_saved,
                             "expected": item_expected,
                             "mismatch": item_mismatch,
                             "detail": item_detail,
                         }
                     )
+                    persist_checkpoint("running")
                     flush_summary("running")
 
                     if col_idx < len(current_row):
@@ -1123,9 +1346,28 @@ def run_automation(args: argparse.Namespace) -> int:
                             sleep_interruptible(item_delay)
 
                 rows_completed += 1
+                persist_checkpoint("running")
                 flush_summary("running")
+
+                if pause_state["requested"]:
+                    pause_note = (
+                        f"Paused after row {rows_completed} "
+                        f"({len(completed_codes)} completed post(s) saved to checkpoint)."
+                    )
+                    persist_checkpoint("paused")
+                    flush_summary("paused", note=pause_note)
+                    msg = (
+                        f"⏸️ Paused profile posts for @{username} ({profile_url}) after row {rows_completed} — "
+                        f"{saved_posts} post(s), {total_saved_media} media downloaded so far. "
+                        "Re-run with the same URL to resume."
+                    )
+                    log.info(msg)
+                    notify(msg)
+                    return 0
+
                 if args.max_rows is not None and rows_completed >= args.max_rows:
                     log.info("Reached --max-rows=%d limit; stopping.", args.max_rows)
+                    persist_checkpoint("paused")
                     break
 
                 # Check whether another row exists before sleeping 5-10 minutes.
@@ -1157,7 +1399,29 @@ def run_automation(args: argparse.Namespace) -> int:
                         delay_min,
                         rows_completed + 1,
                     )
-                    sleep_interruptible(delay_min * 60)
+                    paused_during_sleep = sleep_interruptible(
+                        delay_min * 60,
+                        stop_check=lambda: pause_state["requested"],
+                    )
+                    if paused_during_sleep:
+                        pause_note = (
+                            f"Paused after row {rows_completed} "
+                            f"({len(completed_codes)} completed post(s) saved to checkpoint)."
+                        )
+                        persist_checkpoint("paused")
+                        flush_summary("paused", note=pause_note)
+                        msg = (
+                            f"⏸️ Paused profile posts for @{username} ({profile_url}) after row {rows_completed} — "
+                            f"{saved_posts} post(s), {total_saved_media} media downloaded so far. "
+                            "Re-run with the same URL to resume."
+                        )
+                        log.info(msg)
+                        notify(msg)
+                        return 0
+
+            finished_all = args.max_rows is None or rows_completed < args.max_rows
+            if finished_all and not args.dry_run:
+                clear_checkpoint(cp_path)
 
             elapsed = int(time.monotonic() - started_at)
             has_mismatch = total_saved_media != total_expected_media or bool(mismatches)
@@ -1184,16 +1448,23 @@ def run_automation(args: argparse.Namespace) -> int:
             notify(summary)
             return 0 if not (errors or has_mismatch) else 1
     except KeyboardInterrupt:
+        if completed_codes or failed_codes:
+            persist_checkpoint("interrupted")
         flush_summary("interrupted", note="Interrupted by user.")
         log.info("Interrupted by user.")
         return 130
     except (PlaywrightError, OSError, RuntimeError) as err:
+        if completed_codes or failed_codes:
+            persist_checkpoint("error")
         flush_summary("error", note=f"{type(err).__name__}: {err}")
         log.exception("Unexpected error during profile post automation")
         notify(
             f"❌ Instagram profile automation stopped with an error: {type(err).__name__}: {err}"
         )
         return 1
+    finally:
+        if prev_usr1_handler is not None and hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, prev_usr1_handler)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1310,6 +1581,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_SUMMARY_FILE,
         help=f"Plain-text summary file, overwritten each run and updated after every download (default: {DEFAULT_SUMMARY_FILE}).",
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=DEFAULT_STATE_DIR,
+        help=f"Directory for pause/resume checkpoint files (default: {DEFAULT_STATE_DIR}).",
+    )
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Ignore and clear any saved pause/resume checkpoint for this profile.",
     )
     parser.add_argument(
         "--verbose",

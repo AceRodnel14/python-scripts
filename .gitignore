@@ -9,3 +9,4 @@ jira_worklog_export/generated_*.csv
 .env
 chrome_extension_media_downloader/*.log
 chrome_extension_media_downloader/*_summary.txt
+chrome_extension_media_downloader/.state/
