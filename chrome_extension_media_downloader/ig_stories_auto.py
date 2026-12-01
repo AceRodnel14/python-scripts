@@ -9,12 +9,14 @@ Flow:
    that is already logged into Instagram with Media Downloader installed/loaded.
 2. Open https://www.instagram.com/ and click the first unseen story (or the very
    first story with --include-seen).
-3. For each story URL:
+3. For each story slide:
+   - Skip ads (slides with an 'Ad'/'Sponsored' label in the synced story header).
+   - Pause playback idempotently via the Pause button (fallback: Space) and wait 2s
+     for the slide media and extension button to settle.
    - Click the Media Downloader story button (.md-download-btn[data-md-kind="story"]).
-   - Blur the button and press Space to pause playback while downloading.
    - Wait for the extension toast confirming the file was saved and date set.
-   - Press Space to resume playback.
-   - Wait for the URL to advance to the next story or return to instagram.com.
+   - Resume playback via the Play button (fallback: Space).
+   - Wait for the story to advance (URL or slide fingerprint) or return to instagram.com.
 4. Notify Discord via webhook (DISCORD_WEBHOOK_URL env var or --webhook-url):
    - When returned to instagram.com: all available stories downloaded.
    - If stuck on the same URL (or download) for --stuck-timeout seconds (default 300s):
@@ -54,6 +56,7 @@ VIEW_STORY_SELECTOR = (
     'button:has-text("View story"), div[role="button"]:has-text("View story")'
 )
 TOAST_Z_INDEX = "2147483000"
+PRE_DOWNLOAD_SETTLE_SECONDS = 2.0
 
 LOGIN_RE = re.compile(r"/(accounts/login|challenge|login)\b", re.IGNORECASE)
 PAGE_ERROR_PATTERNS = (
@@ -673,43 +676,160 @@ def resume_story(page: Any) -> bool:
     return read_story_playback_state(page) == "playing"
 
 
+@dataclass(frozen=True)
+class StoryHeaderState:
+    username: str
+    has_ad_label: bool
+    has_time: bool
+
+
 def is_story_ad_label(text: str) -> bool:
     """Return True if a story header label indicates an advertisement."""
     return text.strip().lower() in ("ad", "sponsored")
 
 
-def is_story_ad(page: Any) -> bool:
-    """Return True when the active center story card displays an 'Ad'/'Sponsored' label."""
+def is_header_synced_with_url(header: StoryHeaderState, expected_username: str) -> bool:
+    """Return True when the rendered story header username matches the URL username."""
+    expected = expected_username.strip().lower()
+    actual = header.username.strip().lower()
+    if not expected or expected == "unknown":
+        return True
+    if not actual:
+        return False
+    return actual == expected
+
+
+def is_header_ad(header: StoryHeaderState, expected_username: str = "") -> bool:
+    """Return True only when the synced story header shows an Ad label and no timestamp."""
+    if header.has_time or not header.has_ad_label:
+        return False
+    expected = expected_username.strip().lower()
+    actual = header.username.strip().lower()
+    if expected and expected != "unknown" and actual and actual != expected:
+        return False
+    return True
+
+
+def read_story_header_state(page: Any) -> StoryHeaderState:
+    """Read username, Ad/Sponsored label, and <time> presence from the center story header."""
     from playwright.sync_api import Error as PlaywrightError
 
     try:
-        labels = page.evaluate(
-            """() => {
+        raw = page.evaluate(
+            """(reserved) => {
                 const vw = window.innerWidth || 1;
-                const found = [];
+                const reservedSet = new Set(reserved);
+                const inHeader = (r) =>
+                    r.width > 0 &&
+                    r.height > 0 &&
+                    r.y >= 0 &&
+                    r.y < 160 &&
+                    Math.abs(r.x + r.width / 2 - vw / 2) < 300;
+
+                let username = "";
+                const links = [];
+                for (const a of document.querySelectorAll("a[href]")) {
+                    const r = a.getBoundingClientRect();
+                    if (!inHeader(r)) continue;
+                    const href = a.getAttribute("href") || "";
+                    if (!href.startsWith("/")) continue;
+                    const path = href.split("?")[0].split("#")[0];
+                    const parts = path.split("/").filter(Boolean);
+                    if (parts.length !== 1) continue;
+                    const candidate = parts[0];
+                    if (reservedSet.has(candidate.toLowerCase())) continue;
+                    links.push({ user: candidate, x: r.x, y: r.y });
+                }
+                if (links.length) {
+                    links.sort((a, b) => a.y - b.y || a.x - b.x);
+                    username = links[0].user;
+                }
+
+                const labels = [];
                 for (const el of document.querySelectorAll("span, div")) {
                     if (el.children.length > 0) continue;
                     if (el.closest("a")) continue;
                     const text = (el.textContent || "").trim();
                     if (!text || text.length > 20) continue;
-                    const r = el.getBoundingClientRect();
-                    if (
-                        r.width > 0 &&
-                        r.height > 0 &&
-                        r.y >= 0 &&
-                        r.y < 160 &&
-                        Math.abs(r.x + r.width / 2 - vw / 2) < 300
-                    ) {
-                        found.push(text);
+                    if (inHeader(el.getBoundingClientRect())) {
+                        labels.push(text);
                     }
                 }
-                return found;
-            }"""
+
+                const hasTime = [...document.querySelectorAll("time")].some((t) => {
+                    const dt = t.getAttribute("datetime") || "";
+                    return Boolean(dt) && inHeader(t.getBoundingClientRect());
+                });
+
+                return { username, labels, hasTime };
+            }""",
+            sorted(RESERVED_PATHS),
         )
-        return any(is_story_ad_label(str(t)) for t in (labels or []))
+        if not isinstance(raw, dict):
+            return StoryHeaderState("", False, False)
+        labels = raw.get("labels") or []
+        return StoryHeaderState(
+            username=str(raw.get("username") or ""),
+            has_ad_label=any(is_story_ad_label(str(t)) for t in labels),
+            has_time=bool(raw.get("hasTime")),
+        )
     except PlaywrightError:
-        log.debug("Failed to check story ad label", exc_info=True)
+        log.debug("Failed to read story header state", exc_info=True)
+        return StoryHeaderState("", False, False)
+
+
+def wait_for_story_header_sync(
+    page: Any,
+    expected_username: str,
+    timeout_s: float = 3.0,
+    poll_s: float = 0.1,
+) -> StoryHeaderState:
+    """Wait until the center story header DOM catches up with page.url after a slide switch.
+
+    Prevents reading a stale 'Ad' label from the previous advertiser right after
+    Instagram updates page.url to the next real user's story.
+    """
+    deadline = time.monotonic() + timeout_s
+    synced_without_meta_since: float | None = None
+    expected_lower = expected_username.strip().lower()
+    header = read_story_header_state(page)
+    while time.monotonic() < deadline:
+        if classify_url(page.url) != "story":
+            return header
+        if (
+            expected_lower
+            and expected_lower != "unknown"
+            and extract_story_username(page.url).lower() != expected_lower
+        ):
+            return header
+        if is_header_synced_with_url(header, expected_username):
+            if header.has_time or header.has_ad_label:
+                return header
+            if synced_without_meta_since is None:
+                synced_without_meta_since = time.monotonic()
+            elif time.monotonic() - synced_without_meta_since >= 0.4:
+                return header
+        time.sleep(poll_s)
+        header = read_story_header_state(page)
+    return header
+
+
+def is_story_ad(page: Any, expected_username: str = "") -> bool:
+    """Return True when the active center story card displays an 'Ad'/'Sponsored' label."""
+    target_user = expected_username
+    if not target_user and classify_url(getattr(page, "url", "")) == "story":
+        target_user = extract_story_username(page.url)
+    header = wait_for_story_header_sync(page, target_user)
+    if classify_url(getattr(page, "url", "")) != "story":
         return False
+    now_user = extract_story_username(page.url)
+    if (
+        target_user
+        and target_user != "unknown"
+        and now_user.lower() != target_user.lower()
+    ):
+        return False
+    return is_header_ad(header, target_user)
 
 
 def advance_to_next_story(page: Any) -> None:
@@ -1209,6 +1329,10 @@ def run_automation(args: argparse.Namespace) -> int:
                     return 1 if (errors or has_mismatch) else 0
 
                 if is_story_ad(page):
+                    if classify_url(page.url) != "story" or normalize_url(
+                        page.url
+                    ) != normalize_url(current_url):
+                        continue
                     skipped_ads += 1
                     ad_fp = read_story_fingerprint(page)
                     log.info(
@@ -1227,6 +1351,27 @@ def run_automation(args: argparse.Namespace) -> int:
                         page.keyboard.press("ArrowRight")
                         time.sleep(0.5)
                     continue
+
+                paused = False
+                if not args.dry_run:
+                    # 1. Pause playback first and wait briefly so the slide media,
+                    #    <time>, and download button settle before clicking download.
+                    paused = pause_story(page)
+                    if paused:
+                        log.info(
+                            "Paused story; waiting %.0fs before downloading",
+                            PRE_DOWNLOAD_SETTLE_SECONDS,
+                        )
+                    else:
+                        log.warning(
+                            "Could not confirm story paused; waiting %.0fs before downloading",
+                            PRE_DOWNLOAD_SETTLE_SECONDS,
+                        )
+                    time.sleep(PRE_DOWNLOAD_SETTLE_SECONDS)
+                    if classify_url(page.url) != "story":
+                        continue
+                    if is_story_ad(page):
+                        continue
 
                 btn = page.locator(STORY_BTN_SELECTOR).first
                 try:
@@ -1249,13 +1394,8 @@ def run_automation(args: argparse.Namespace) -> int:
 
                 # Refresh current_url and capture active slide fingerprint (dt, media_src)
                 # so slide transitions are detected even when the URL stays /stories/<user>/.
-                # Wait briefly for <time datetime> to hydrate (sponsored stories may omit it).
                 current_url = page.url
                 slide_fp = read_story_fingerprint(page)
-                fp_deadline = time.monotonic() + 2.0
-                while not slide_fp[0] and time.monotonic() < fp_deadline:
-                    time.sleep(0.2)
-                    slide_fp = read_story_fingerprint(page)
                 if slide_fp == ("", ""):
                     fp_deadline = time.monotonic() + 1.5
                     while slide_fp == ("", "") and time.monotonic() < fp_deadline:
@@ -1286,24 +1426,17 @@ def run_automation(args: argparse.Namespace) -> int:
                     )
                     flush_summary("running")
                     log.info(
-                        "[dry-run] Would click download, pause, wait for date-set toast, and resume on %s",
+                        "[dry-run] Would pause, wait %.0fs, click download, wait for date-set toast, and resume on %s",
+                        PRE_DOWNLOAD_SETTLE_SECONDS,
                         current_url,
                     )
                 else:
                     prev_toast = read_toast(page)
                     prev_text = prev_toast.text if prev_toast else ""
 
-                    # 1. Click Media Downloader download button
+                    # 2. Click Media Downloader download button
                     btn.click()
-                    # 2. Pause playback idempotently via Pause button (fallback: Space)
-                    time.sleep(0.15)
-                    paused = pause_story(page)
-                    if paused:
-                        log.info("Clicked download and paused story")
-                    else:
-                        log.warning(
-                            "Clicked download but could not confirm story paused"
-                        )
+                    log.info("Clicked download; waiting for completion toast")
 
                     # 3. Wait for toast confirming save + date set (or warning/error)
                     toast, progress_expected = wait_for_download_complete(

@@ -548,3 +548,51 @@ def test_is_story_ad_label_and_advance_fallback(
 
     ig_stories_auto.advance_to_next_story(FakePage())
     assert events == ["blur", "key:ArrowRight"]
+
+
+def test_is_story_ad_waits_for_header_sync_after_ad_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Reproduce the exact race: page.url already switched to silver_chae_526,
+    # while the DOM still renders the previous advertiser's ("lightsbyfgi") Ad
+    # header for two polls before React mounts silver_chae_526 + <time>.
+    class FakePage:
+        url = "https://www.instagram.com/stories/silver_chae_526/4042411557316929241/"
+
+    states = iter(
+        [
+            ig_stories_auto.StoryHeaderState("lightsbyfgi", True, False),
+            ig_stories_auto.StoryHeaderState("lightsbyfgi", True, False),
+            ig_stories_auto.StoryHeaderState("silver_chae_526", False, True),
+        ]
+    )
+    monkeypatch.setattr(
+        ig_stories_auto, "read_story_header_state", lambda _p: next(states)
+    )
+    monkeypatch.setattr(ig_stories_auto.time, "sleep", lambda _s: None)
+
+    assert ig_stories_auto.is_story_ad(FakePage()) is False
+
+
+def test_is_story_ad_detects_synced_ad_and_rejects_mismatched_stale_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pure header checks
+    stale = ig_stories_auto.StoryHeaderState("lightsbyfgi", True, False)
+    assert not ig_stories_auto.is_header_ad(stale, "silver_chae_526")
+    assert ig_stories_auto.is_header_ad(stale, "lightsbyfgi")
+
+    # Real story with a <time> is never an ad even if some label matched
+    with_time = ig_stories_auto.StoryHeaderState("silver_chae_526", True, True)
+    assert not ig_stories_auto.is_header_ad(with_time, "silver_chae_526")
+
+    # Synced ad slide returns True
+    class AdPage:
+        url = "https://www.instagram.com/stories/lightsbyfgi/4036433208667209602/"
+
+    monkeypatch.setattr(
+        ig_stories_auto,
+        "read_story_header_state",
+        lambda _p: ig_stories_auto.StoryHeaderState("lightsbyfgi", True, False),
+    )
+    assert ig_stories_auto.is_story_ad(AdPage()) is True
