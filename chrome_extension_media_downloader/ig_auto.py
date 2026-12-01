@@ -452,6 +452,8 @@ class IgAutoApp(App[int]):
             else None
         )
         self.proc: asyncio.subprocess.Process | None = None
+        self.proc_pgid: int | None = None
+        self.stopping: bool = False
         self.active_action: ActionSpec | None = None
         self.active_verbose: bool = False
         self.run_started_at: float = 0.0
@@ -748,6 +750,75 @@ class IgAutoApp(App[int]):
             stderr=asyncio.subprocess.DEVNULL,
             start_new_session=True,
         )
+        self.proc_pgid = self.proc.pid
+        self.stopping = False
+
+    @staticmethod
+    def _pgid_alive(pgid: int) -> bool:
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                rparen = stat.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat[rparen + 2 :].split()
+                if len(fields) >= 3 and fields[2] == str(pgid) and fields[0] != "Z":
+                    return True
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    @staticmethod
+    def _signal_pgid(pgid: int, sig: signal.Signals) -> bool:
+        try:
+            os.killpg(pgid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+
+    async def _terminate_child_group(self, *, graceful_timeout: float = 4.0) -> None:
+        """Stop the child process and every descendant in its process group."""
+        proc = self.proc
+        pgid = self.proc_pgid or (proc.pid if proc is not None else None)
+        if pgid is None:
+            return
+
+        async def _wait_pgid_gone(timeout_s: float) -> bool:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=0.15)
+                    except TimeoutError:
+                        pass
+                if not self._pgid_alive(pgid):
+                    return True
+                await asyncio.sleep(0.1)
+            return not self._pgid_alive(pgid)
+
+        self._signal_pgid(pgid, signal.SIGINT)
+        if not await _wait_pgid_gone(graceful_timeout):
+            self._signal_pgid(pgid, signal.SIGTERM)
+            if not await _wait_pgid_gone(2.0):
+                self._signal_pgid(pgid, signal.SIGKILL)
+                await _wait_pgid_gone(1.0)
+        if proc is not None and proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
+        self.proc_pgid = None
 
     def _poll_run(self) -> None:
         if self.active_action is None:
@@ -792,15 +863,24 @@ class IgAutoApp(App[int]):
             rc = self.proc.returncode
             elapsed = int(time.monotonic() - self.run_started_at)
             if rc is not None:
+                if self.proc_pgid is not None and self._pgid_alive(self.proc_pgid):
+                    self._signal_pgid(self.proc_pgid, signal.SIGTERM)
                 self.exit_code = rc
-                verb = "Paused" if self.pause_requested and rc == 0 else "Finished"
+                if self.stopping:
+                    verb = "Stopped"
+                elif self.pause_requested and rc == 0:
+                    verb = "Paused"
+                else:
+                    verb = "Finished"
                 status_text = f"{verb} {self.active_action.script_name} — exit code {rc} ({elapsed}s)"
                 self.query_one("#run-status", Static).update(status_text)
                 self.query_one("#pause-btn", Button).disabled = True
                 self.query_one("#stop-btn", Button).disabled = True
                 self.query_one("#new-run-btn", Button).disabled = False
                 self.proc = None
-            else:
+                self.proc_pgid = None
+                self.stopping = False
+            elif not self.stopping:
                 mode_label = "verbose" if self.active_verbose else "silent"
                 pause_suffix = (
                     " — pausing after current row..." if self.pause_requested else ""
@@ -817,6 +897,7 @@ class IgAutoApp(App[int]):
             or self.active_action.key not in PAUSABLE_ACTIONS
             or not hasattr(signal, "SIGUSR1")
             or self.pause_requested
+            or self.stopping
         ):
             return
         try:
@@ -830,35 +911,31 @@ class IgAutoApp(App[int]):
         )
 
     async def action_stop_run(self) -> None:
-        if self.proc is not None and self.proc.returncode is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGINT)
-            except ProcessLookupError:
-                pass
-            self.query_one("#run-status", Static).update(
-                "Sending interrupt (SIGINT) to stop cleanly..."
-            )
+        if self.proc is None or self.stopping:
+            return
+        self.stopping = True
+        self.query_one("#pause-btn", Button).disabled = True
+        self.query_one("#stop-btn", Button).disabled = True
+        self.query_one("#run-status", Static).update(
+            "Stopping script and closing launched Chrome..."
+        )
+        await self._terminate_child_group(graceful_timeout=4.0)
+        self._poll_run()
 
     def action_new_run(self) -> None:
         if self.proc is not None and self.proc.returncode is None:
             return
         self.active_action = None
         self.pause_requested = False
+        self.stopping = False
         self.query_one("#run-view").add_class("hidden")
         self.query_one("#setup-view").remove_class("hidden")
         raw_url = self.query_one("#url-input", Input).value
         self._refresh_detection(raw_url)
 
     async def action_quit_app(self) -> None:
-        if self.proc is not None and self.proc.returncode is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGINT)
-                await asyncio.wait_for(self.proc.wait(), timeout=3.0)
-            except (ProcessLookupError, TimeoutError):
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        if self.proc is not None or self.proc_pgid is not None:
+            await self._terminate_child_group(graceful_timeout=3.0)
         self.exit(self.exit_code)
 
 

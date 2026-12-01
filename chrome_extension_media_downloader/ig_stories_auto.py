@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -348,17 +349,50 @@ def cdp_up(cdp_url: str) -> bool:
         return False
 
 
+def close_launched_chrome(chrome_proc: subprocess.Popen[bytes] | None) -> None:
+    """Terminate a Chrome process group launched by this script."""
+    if chrome_proc is None:
+        return
+    if chrome_proc.poll() is not None:
+        return
+    log.info("Closing launched Chrome (pid=%d)...", chrome_proc.pid)
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(chrome_proc.pid, signal.SIGTERM)
+        else:
+            chrome_proc.terminate()
+    except (ProcessLookupError, OSError):
+        return
+    try:
+        chrome_proc.wait(timeout=5.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(chrome_proc.pid, signal.SIGKILL)
+        else:
+            chrome_proc.kill()
+        chrome_proc.wait(timeout=2.0)
+    except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def ensure_chrome(
     chrome_bin: str,
     profile_dir: Path,
     cdp_host: str,
     cdp_port: int,
-) -> str:
-    """Ensure a visible Chrome instance is listening on CDP and return its base URL."""
+) -> tuple[str, subprocess.Popen[bytes] | None]:
+    """Ensure a visible Chrome instance is listening on CDP.
+
+    Returns (cdp_url, chrome_proc) where chrome_proc is set only when this
+    script launched Chrome (None when attaching to an already-running Chrome).
+    """
     cdp_url = f"http://{cdp_host}:{cdp_port}"
     if cdp_up(cdp_url):
         log.info("Chrome already listening on %s; attaching", cdp_url)
-        return cdp_url
+        return cdp_url, None
     cmd = [
         chrome_bin,
         f"--user-data-dir={profile_dir}",
@@ -369,7 +403,7 @@ def ensure_chrome(
         "--no-default-browser-check",
     ]
     log.info("Launching visible Chrome: %s", " ".join(cmd))
-    subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -379,8 +413,9 @@ def ensure_chrome(
     for _ in range(60):
         if cdp_up(cdp_url):
             log.info("Chrome CDP is ready")
-            return cdp_url
+            return cdp_url, proc
         time.sleep(0.5)
+    close_launched_chrome(proc)
     raise RuntimeError(
         f"Chrome did not open {cdp_url} within 30s. If Chrome is already running with "
         f"profile {profile_dir} without --remote-debugging-port, close it and retry."
@@ -638,6 +673,55 @@ def resume_story(page: Any) -> bool:
     return read_story_playback_state(page) == "playing"
 
 
+def is_story_ad_label(text: str) -> bool:
+    """Return True if a story header label indicates an advertisement."""
+    return text.strip().lower() in ("ad", "sponsored")
+
+
+def is_story_ad(page: Any) -> bool:
+    """Return True when the active center story card displays an 'Ad'/'Sponsored' label."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        labels = page.evaluate(
+            """() => {
+                const vw = window.innerWidth || 1;
+                const found = [];
+                for (const el of document.querySelectorAll("span, div")) {
+                    if (el.children.length > 0) continue;
+                    if (el.closest("a")) continue;
+                    const text = (el.textContent || "").trim();
+                    if (!text || text.length > 20) continue;
+                    const r = el.getBoundingClientRect();
+                    if (
+                        r.width > 0 &&
+                        r.height > 0 &&
+                        r.y >= 0 &&
+                        r.y < 160 &&
+                        Math.abs(r.x + r.width / 2 - vw / 2) < 300
+                    ) {
+                        found.push(text);
+                    }
+                }
+                return found;
+            }"""
+        )
+        return any(is_story_ad_label(str(t)) for t in (labels or []))
+    except PlaywrightError:
+        log.debug("Failed to check story ad label", exc_info=True)
+        return False
+
+
+def advance_to_next_story(page: Any) -> None:
+    """Advance immediately to the next story slide via Next button (fallback: ArrowRight)."""
+    if _click_visible_svg_control(page, "Next"):
+        return
+    if _click_visible_svg_control_js(page, "Next"):
+        return
+    blur_active_element(page)
+    page.keyboard.press("ArrowRight")
+
+
 def read_story_fingerprint(page: Any) -> tuple[str, str]:
     """Return (time_datetime, active_media_src) for the active center story slide.
 
@@ -830,7 +914,7 @@ def run_automation(args: argparse.Namespace) -> int:
     )
 
     try:
-        cdp_url = ensure_chrome(
+        cdp_url, chrome_proc = ensure_chrome(
             args.chrome_bin, profile_dir, args.cdp_host, args.cdp_port
         )
     except (OSError, RuntimeError) as err:
@@ -839,8 +923,18 @@ def run_automation(args: argparse.Namespace) -> int:
         notify(f"❌ {msg}")
         return 2
 
+    keep_chrome_open = False
+    prev_term_handler = None
+    if hasattr(signal, "SIGTERM"):
+
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            raise KeyboardInterrupt
+
+        prev_term_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
+
     started_at = time.monotonic()
     saved_count = 0
+    skipped_ads = 0
     total_saved_media = 0
     total_expected_media = 0
     stories_by_user: dict[str, list[dict[str, Any]]] = {}
@@ -976,6 +1070,7 @@ def run_automation(args: argparse.Namespace) -> int:
                 log.debug("Could not bring tab to front", exc_info=True)
 
             if classify_url(page.url) == "login":
+                keep_chrome_open = True
                 msg = "Instagram login required in Chrome; please log in manually and re-run."
                 log.error(msg)
                 notify(f"⚠️ {msg}")
@@ -995,6 +1090,7 @@ def run_automation(args: argparse.Namespace) -> int:
                     )
                 except PlaywrightTimeoutError:
                     if classify_url(page.url) == "login":
+                        keep_chrome_open = True
                         msg = "Instagram login required in Chrome; please log in manually and re-run."
                         log.error(msg)
                         notify(f"⚠️ {msg}")
@@ -1112,11 +1208,33 @@ def run_automation(args: argparse.Namespace) -> int:
                     notify(summary)
                     return 1 if (errors or has_mismatch) else 0
 
+                if is_story_ad(page):
+                    skipped_ads += 1
+                    ad_fp = read_story_fingerprint(page)
+                    log.info(
+                        "Skipping ad story (%d skipped): %s", skipped_ads, current_url
+                    )
+                    advance_to_next_story(page)
+                    outcome, _next_url = wait_for_story_advance(
+                        page,
+                        current_url,
+                        ad_fp,
+                        return_url_norm,
+                        timeout_s=10.0,
+                    )
+                    if outcome == "timeout":
+                        blur_active_element(page)
+                        page.keyboard.press("ArrowRight")
+                        time.sleep(0.5)
+                    continue
+
                 btn = page.locator(STORY_BTN_SELECTOR).first
                 try:
                     btn.wait_for(state="visible", timeout=15000)
                 except PlaywrightTimeoutError:
                     if classify_url(page.url) != "story":
+                        continue
+                    if is_story_ad(page):
                         continue
                     page_err = read_page_error(page)
                     detail = f" ({page_err})" if page_err else ""
@@ -1147,6 +1265,8 @@ def run_automation(args: argparse.Namespace) -> int:
                 if slide_fp[0]:
                     log.info("Processing story: %s (ts=%s)", current_url, slide_fp[0])
                 else:
+                    if is_story_ad(page):
+                        continue
                     log.info("Processing story: %s", current_url)
 
                 story_user = extract_story_username(current_url)
@@ -1293,6 +1413,11 @@ def run_automation(args: argparse.Namespace) -> int:
             f"❌ Instagram story automation stopped with an error: {type(err).__name__}: {err}"
         )
         return 1
+    finally:
+        if prev_term_handler is not None and hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, prev_term_handler)
+        if not keep_chrome_open:
+            close_launched_chrome(chrome_proc)
 
 
 def build_parser() -> argparse.ArgumentParser:

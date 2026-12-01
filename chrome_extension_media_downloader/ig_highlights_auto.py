@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -358,12 +359,43 @@ def cdp_ready(host: str, port: int) -> bool:
         return False
 
 
-def ensure_chrome(chrome_bin: str, profile_dir: Path, host: str, port: int) -> str:
-    """Return CDP endpoint, launching visible Chrome if not already listening."""
+def close_launched_chrome(chrome_proc: subprocess.Popen[bytes] | None) -> None:
+    """Terminate a Chrome process group launched by this script."""
+    if chrome_proc is None:
+        return
+    if chrome_proc.poll() is not None:
+        return
+    log.info("Closing launched Chrome (pid=%d)...", chrome_proc.pid)
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(chrome_proc.pid, signal.SIGTERM)
+        else:
+            chrome_proc.terminate()
+    except (ProcessLookupError, OSError):
+        return
+    try:
+        chrome_proc.wait(timeout=5.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(chrome_proc.pid, signal.SIGKILL)
+        else:
+            chrome_proc.kill()
+        chrome_proc.wait(timeout=2.0)
+    except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def ensure_chrome(
+    chrome_bin: str, profile_dir: Path, host: str, port: int
+) -> tuple[str, subprocess.Popen[bytes] | None]:
+    """Return (cdp_url, chrome_proc), launching visible Chrome if not already listening."""
     cdp_url = f"http://{host}:{port}"
     if cdp_ready(host, port):
         log.info("Attaching to existing Chrome at %s", cdp_url)
-        return cdp_url
+        return cdp_url, None
 
     profile_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -376,7 +408,7 @@ def ensure_chrome(chrome_bin: str, profile_dir: Path, host: str, port: int) -> s
         "--no-default-browser-check",
     ]
     log.info("Launching Chrome visibly with profile %s", profile_dir)
-    subprocess.Popen(
+    proc = subprocess.Popen(
         cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -385,8 +417,9 @@ def ensure_chrome(chrome_bin: str, profile_dir: Path, host: str, port: int) -> s
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
         if cdp_ready(host, port):
-            return cdp_url
+            return cdp_url, proc
         time.sleep(0.25)
+    close_launched_chrome(proc)
     raise RuntimeError(f"Chrome did not open CDP port at {cdp_url} within 20s")
 
 
@@ -786,7 +819,7 @@ def run_automation(args: argparse.Namespace) -> int:
     )
 
     try:
-        cdp_url = ensure_chrome(
+        cdp_url, chrome_proc = ensure_chrome(
             args.chrome_bin, profile_dir, args.cdp_host, args.cdp_port
         )
     except (OSError, RuntimeError) as err:
@@ -794,6 +827,15 @@ def run_automation(args: argparse.Namespace) -> int:
         log.error(msg)
         notify(f"❌ {msg}")
         return 2
+
+    keep_chrome_open = False
+    prev_term_handler = None
+    if hasattr(signal, "SIGTERM"):
+
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            raise KeyboardInterrupt
+
+        prev_term_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
 
     started_at = time.monotonic()
     highlights: list[HighlightTarget] = []
@@ -903,6 +945,7 @@ def run_automation(args: argparse.Namespace) -> int:
                 time.sleep(3.5)
 
                 if LOGIN_RE.search(page.url):
+                    keep_chrome_open = True
                     msg = f"Instagram redirected to login ({page.url}). Please log in manually in Chrome."
                     flush_summary("error", note=msg)
                     log.error(msg)
@@ -977,6 +1020,7 @@ def run_automation(args: argparse.Namespace) -> int:
                 time.sleep(2.5)
 
                 if LOGIN_RE.search(page.url):
+                    keep_chrome_open = True
                     msg = f"Instagram redirected to login ({page.url}). Please log in manually in Chrome."
                     flush_summary("error", note=msg)
                     log.error(msg)
@@ -1213,6 +1257,11 @@ def run_automation(args: argparse.Namespace) -> int:
             f"❌ Instagram highlights automation stopped with an error: {type(err).__name__}: {err}"
         )
         return 1
+    finally:
+        if prev_term_handler is not None and hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, prev_term_handler)
+        if not keep_chrome_open:
+            close_launched_chrome(chrome_proc)
 
 
 def build_parser() -> argparse.ArgumentParser:

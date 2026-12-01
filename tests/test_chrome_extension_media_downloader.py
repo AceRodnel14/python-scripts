@@ -1,4 +1,8 @@
 import asyncio
+import os
+import signal
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -430,3 +434,117 @@ def test_ig_auto_shows_checkpoint_banner_and_fresh_flag(
         fresh=True,
     )
     assert "--fresh" not in cmd_stories
+
+
+@pytest.mark.parametrize(
+    "module",
+    [ig_posts_auto, ig_reels_auto, ig_stories_auto, ig_highlights_auto],
+)
+def test_close_launched_chrome_terminates_and_escalates(
+    module: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signals_sent: list[tuple[int, int]] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        signals_sent.append((pgid, sig))
+
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+
+    # None or already-exited process is a no-op
+    module.close_launched_chrome(None)
+    assert signals_sent == []
+
+    class ExitedProc:
+        pid = 111
+
+        def poll(self) -> int:
+            return 0
+
+    module.close_launched_chrome(ExitedProc())
+    assert signals_sent == []
+
+    # Running process that ignores SIGTERM gets escalated to SIGKILL
+    class StubbornProc:
+        pid = 222
+        wait_calls = 0
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float = 0.0) -> int:
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise subprocess.TimeoutExpired(cmd="chrome", timeout=timeout)
+            return -9
+
+    module.close_launched_chrome(StubbornProc())
+    assert signals_sent == [(222, signal.SIGTERM), (222, signal.SIGKILL)]
+
+
+def test_ig_auto_terminate_child_group_kills_entire_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("URL", raising=False)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("URL=\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        app = ig_auto.IgAutoApp(initial_url="", env_file=empty_env)
+        # Spawn a parent + child in a new session; parent ignores SIGINT so
+        # SIGTERM escalation is exercised too.
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            (
+                "import signal, subprocess, sys, time; "
+                "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+                "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                "time.sleep(60)"
+            ),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        app.proc = proc
+        app.proc_pgid = proc.pid
+        pgid = proc.pid
+        await asyncio.sleep(0.25)
+        assert app._pgid_alive(pgid)
+
+        await app._terminate_child_group(graceful_timeout=0.3)
+        assert not app._pgid_alive(pgid)
+        assert proc.returncode is not None
+
+    asyncio.run(scenario())
+
+
+def test_is_story_ad_label_and_advance_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert ig_stories_auto.is_story_ad_label("Ad")
+    assert ig_stories_auto.is_story_ad_label("  sponsored  ")
+    assert not ig_stories_auto.is_story_ad_label("Address")
+    assert not ig_stories_auto.is_story_ad_label("14h")
+    assert not ig_stories_auto.is_story_ad_label("")
+
+    events: list[str] = []
+
+    class FakeKeyboard:
+        def press(self, key: str) -> None:
+            events.append(f"key:{key}")
+
+    class FakePage:
+        keyboard = FakeKeyboard()
+
+    monkeypatch.setattr(
+        ig_stories_auto, "_click_visible_svg_control", lambda _p, _l: False
+    )
+    monkeypatch.setattr(
+        ig_stories_auto, "_click_visible_svg_control_js", lambda _p, _l: False
+    )
+    monkeypatch.setattr(
+        ig_stories_auto, "blur_active_element", lambda _p: events.append("blur")
+    )
+
+    ig_stories_auto.advance_to_next_story(FakePage())
+    assert events == ["blur", "key:ArrowRight"]
