@@ -134,6 +134,17 @@ def resolve_effective_url(url: str) -> str:
     return raw if raw else DEFAULT_URL
 
 
+def is_at_scroll_end(widget: Any, *, tolerance: float = 2.0) -> bool:
+    """Return True when a scrollable widget is at (or within tolerance of) the bottom."""
+    max_y = float(getattr(widget, "max_scroll_y", 0))
+    if max_y <= 0:
+        return True
+    if bool(getattr(widget, "is_vertical_scroll_end", False)):
+        return True
+    scroll_y = float(getattr(widget, "scroll_y", 0))
+    return scroll_y >= max_y - tolerance
+
+
 def copy_text_to_system_clipboard(text: str) -> bool:
     """Best-effort copy to a Linux system clipboard utility if installed."""
     candidates: tuple[list[str], ...] = (
@@ -552,7 +563,11 @@ class IgAutoApp(App[int]):
                             classes="copy-btn",
                         )
                     yield RichLog(
-                        id="log-stream", highlight=False, markup=False, wrap=True
+                        id="log-stream",
+                        highlight=False,
+                        markup=False,
+                        wrap=True,
+                        auto_scroll=False,
                     )
                 with Vertical(id="summary-pane", classes="pane-box"):
                     with Horizontal(classes="pane-header"):
@@ -709,6 +724,8 @@ class IgAutoApp(App[int]):
 
         log_stream = self.query_one("#log-stream", RichLog)
         log_stream.clear()
+        summary_scroll = self.query_one("#summary-scroll", VerticalScroll)
+        summary_scroll.scroll_home(animate=False)
         self.query_one("#summary-content", Static).update(
             f"Starting {action.script_name}..."
         )
@@ -843,8 +860,14 @@ class IgAutoApp(App[int]):
                         if chunk:
                             self.log_text_chunks.append(chunk)
                             log_stream = self.query_one("#log-stream", RichLog)
+                            should_scroll = is_at_scroll_end(log_stream)
                             for line in chunk.splitlines():
-                                log_stream.write(line)
+                                log_stream.write(line, scroll_end=False)
+                            if should_scroll:
+                                log_stream.scroll_end(animate=False)
+                                self.call_after_refresh(
+                                    log_stream.scroll_end, animate=False
+                                )
             except OSError:
                 pass
 
@@ -854,8 +877,16 @@ class IgAutoApp(App[int]):
                 if st.st_mtime >= self._pre_run_summary_mtime:
                     text = summary_path.read_text(encoding="utf-8", errors="replace")
                     if text != self.last_summary_text:
+                        summary_scroll = self.query_one(
+                            "#summary-scroll", VerticalScroll
+                        )
+                        should_scroll = is_at_scroll_end(summary_scroll)
                         self.last_summary_text = text
                         self.query_one("#summary-content", Static).update(text)
+                        if should_scroll:
+                            self.call_after_refresh(
+                                summary_scroll.scroll_end, animate=False
+                            )
             except OSError:
                 pass
 

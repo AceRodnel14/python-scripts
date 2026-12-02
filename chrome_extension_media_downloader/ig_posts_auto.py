@@ -334,6 +334,25 @@ def classify_resumed_tile(
     return "", passed_resumed_block
 
 
+def format_duration(seconds: int) -> str:
+    """Format a non-negative duration in seconds as a human-readable string."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes > 0:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def pluralize(count: int, singular: str, plural: str | None = None) -> str:
+    """Return singular or plural noun for count."""
+    if count == 1:
+        return f"{count} {singular}"
+    return f"{count} {plural or singular + 's'}"
+
+
 def write_posts_summary(
     summary_file: Path,
     *,
@@ -351,6 +370,7 @@ def write_posts_summary(
     note: str = "",
     resumed_history: list[dict[str, Any]] | None = None,
     new_posts_count: int = 0,
+    elapsed_seconds: int | None = None,
 ) -> None:
     """Atomically write the plain-text profile posts summary file."""
     summary_file.parent.mkdir(parents=True, exist_ok=True)
@@ -405,6 +425,29 @@ def write_posts_summary(
                 f"- Row {rec['row']}, Col {rec['col']}: {rec['url']} [{rec['status']}]{tag} "
                 f"media: {rec['saved']}/{rec['expected']}{flag}{detail}"
             )
+    status_line = f"  Status: {status}"
+    if elapsed_seconds is not None:
+        status_line += f" (elapsed: {format_duration(elapsed_seconds)})"
+    lines.extend(
+        [
+            "",
+            "Summary:",
+            status_line,
+            (
+                f"  Downloaded: {pluralize(saved_posts, 'post')}, "
+                f"{pluralize(total_saved_media, 'media file')} "
+                f"(expected {total_expected_media} — {match_label}) "
+                f"across {pluralize(rows_completed, 'row')}"
+            ),
+            (
+                f"  Issues: {pluralize(warnings_count, 'warning')}, "
+                f"{pluralize(errors_count, 'error')}, "
+                f"{pluralize(mismatches_count, 'mismatch', 'mismatches')}"
+            ),
+        ]
+    )
+    if note:
+        lines.append(f"  Note: {note}")
     tmp_path = summary_file.with_suffix(summary_file.suffix + ".tmp")
     tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.replace(tmp_path, summary_file)
@@ -948,10 +991,12 @@ def run_automation(args: argparse.Namespace) -> int:
         return 2
 
     keep_chrome_open = False
+    interrupt_state = {"note": "Interrupted by user (Ctrl+C)."}
     prev_term_handler = None
     if hasattr(signal, "SIGTERM"):
 
         def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            interrupt_state["note"] = "Terminated by signal (SIGTERM)."
             raise KeyboardInterrupt
 
         prev_term_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -1058,7 +1103,11 @@ def run_automation(args: argparse.Namespace) -> int:
             },
         )
 
+    summary_state = {"finalized": False}
+
     def flush_summary(status: str, note: str = "") -> None:
+        if status != "running":
+            summary_state["finalized"] = True
         write_posts_summary(
             args.summary_file,
             status=status,
@@ -1075,6 +1124,7 @@ def run_automation(args: argparse.Namespace) -> int:
             note=note,
             resumed_history=resumed_history,
             new_posts_count=new_posts_count,
+            elapsed_seconds=int(time.monotonic() - started_at),
         )
 
     flush_summary("running")
@@ -1506,8 +1556,8 @@ def run_automation(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         if completed_codes or failed_codes:
             persist_checkpoint("interrupted")
-        flush_summary("interrupted", note="Interrupted by user.")
-        log.info("Interrupted by user.")
+        flush_summary("interrupted", note=interrupt_state["note"])
+        log.info(interrupt_state["note"])
         return 130
     except (PlaywrightError, OSError, RuntimeError) as err:
         if completed_codes or failed_codes:
@@ -1519,6 +1569,11 @@ def run_automation(args: argparse.Namespace) -> int:
         )
         return 1
     finally:
+        if not summary_state["finalized"]:
+            try:
+                flush_summary("interrupted", note=interrupt_state["note"])
+            except OSError:
+                pass
         if prev_usr1_handler is not None and hasattr(signal, "SIGUSR1"):
             signal.signal(signal.SIGUSR1, prev_usr1_handler)
         if prev_term_handler is not None and hasattr(signal, "SIGTERM"):

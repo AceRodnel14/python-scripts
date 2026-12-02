@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from textual.widgets import Button, Input
+from textual.containers import VerticalScroll
+from textual.widgets import Button, Input, RichLog
 
 from chrome_extension_media_downloader import (
     ig_auto,
@@ -621,3 +622,277 @@ def test_restore_default_download_behavior(module: Any) -> None:
     assert "restore_default_download_behavior(" in inspect.getsource(
         module.run_automation
     )
+
+
+def test_ig_auto_live_tail_auto_scrolls_and_respects_manual_scroll_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("URL", raising=False)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("URL=\n", encoding="utf-8")
+    monkeypatch.setattr(ig_auto, "SCRIPT_DIR", tmp_path)
+
+    log_file = tmp_path / ig_auto.ACTIONS["posts"].log_name
+    summary_file = tmp_path / ig_auto.ACTIONS["posts"].summary_name
+
+    async def scenario() -> None:
+        app = ig_auto.IgAutoApp(initial_url="", env_file=empty_env)
+        async with app.run_test(size=(120, 24)) as pilot:
+            app.query_one("#setup-view").add_class("hidden")
+            app.query_one("#run-view").remove_class("hidden")
+            app.active_action = ig_auto.ACTIONS["posts"]
+            app.active_verbose = True
+            app._pre_run_log_mtime = 0.0
+            app._pre_run_summary_mtime = 0.0
+            app.log_offset = 0
+            app.last_summary_text = ""
+
+            # First batch of lines exceeds the viewport; both panes should auto-scroll to end.
+            log_file.write_text(
+                "\n".join(f"log line {i}" for i in range(1, 60)) + "\n",
+                encoding="utf-8",
+            )
+            summary_file.write_text(
+                "\n".join(f"summary line {i}" for i in range(1, 60)) + "\n",
+                encoding="utf-8",
+            )
+            app._poll_run()
+            await pilot.pause()
+            await pilot.pause()
+
+            log_stream = app.query_one("#log-stream", RichLog)
+            summary_scroll = app.query_one("#summary-scroll", VerticalScroll)
+            assert log_stream.max_scroll_y > 0
+            assert summary_scroll.max_scroll_y > 0
+            assert ig_auto.is_at_scroll_end(log_stream)
+            assert ig_auto.is_at_scroll_end(summary_scroll)
+
+            # Scroll both panes back to the top; further updates must NOT yank them down.
+            log_stream.scroll_home(animate=False)
+            summary_scroll.scroll_home(animate=False)
+            await pilot.pause()
+            assert not ig_auto.is_at_scroll_end(log_stream)
+            assert not ig_auto.is_at_scroll_end(summary_scroll)
+
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write("log line 60\nlog line 61\n")
+            summary_file.write_text(
+                summary_file.read_text(encoding="utf-8")
+                + "summary line 60\nsummary line 61\n",
+                encoding="utf-8",
+            )
+            app._poll_run()
+            await pilot.pause()
+            await pilot.pause()
+
+            assert log_stream.scroll_y == 0
+            assert summary_scroll.scroll_y == 0
+
+            # Scrolling back to the bottom resumes live-tail auto-scrolling.
+            log_stream.scroll_end(animate=False)
+            summary_scroll.scroll_end(animate=False)
+            await pilot.pause()
+
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(f"log line {i}" for i in range(62, 80)) + "\n")
+            summary_file.write_text(
+                summary_file.read_text(encoding="utf-8")
+                + "\n".join(f"summary line {i}" for i in range(62, 80))
+                + "\n",
+                encoding="utf-8",
+            )
+            app._poll_run()
+            await pilot.pause()
+            await pilot.pause()
+
+            assert ig_auto.is_at_scroll_end(log_stream)
+            assert ig_auto.is_at_scroll_end(summary_scroll)
+
+    asyncio.run(scenario())
+
+
+def test_posts_and_reels_summary_include_human_readable_statistics(
+    tmp_path: Path,
+) -> None:
+    posts_summary = tmp_path / "posts_summary.txt"
+    ig_posts_auto.write_posts_summary(
+        posts_summary,
+        status="paused",
+        username="demo_user",
+        profile_url="https://www.instagram.com/demo_user/",
+        rows_completed=23,
+        saved_posts=112,
+        total_saved_media=485,
+        total_expected_media=485,
+        warnings_count=1,
+        errors_count=0,
+        mismatches_count=0,
+        records=[],
+        note="Paused after row 23 (112 completed post(s) saved to checkpoint).",
+        elapsed_seconds=11970,
+    )
+    posts_text = posts_summary.read_text(encoding="utf-8")
+    assert "Summary:" in posts_text
+    assert "Status: paused (elapsed: 3h 19m 30s)" in posts_text
+    assert (
+        "Downloaded: 112 posts, 485 media files (expected 485 — MATCH) across 23 rows"
+        in posts_text
+    )
+    assert "Issues: 1 warning, 0 errors, 0 mismatches" in posts_text
+    assert "Note: Paused after row 23" in posts_text
+
+    reels_summary = tmp_path / "reels_summary.txt"
+    ig_reels_auto.write_reels_summary(
+        reels_summary,
+        status="interrupted",
+        username="demo_user",
+        reels_url="https://www.instagram.com/demo_user/reels/",
+        rows_completed=1,
+        saved_reels=1,
+        total_saved_media=1,
+        total_expected_media=1,
+        warnings_count=0,
+        errors_count=0,
+        mismatches_count=0,
+        records=[],
+        note="Terminated by signal (SIGTERM).",
+        elapsed_seconds=42,
+    )
+    reels_text = reels_summary.read_text(encoding="utf-8")
+    assert "Status: interrupted (elapsed: 42s)" in reels_text
+    assert (
+        "Downloaded: 1 reel, 1 media file (expected 1 — MATCH) across 1 row"
+        in reels_text
+    )
+    assert "Note: Terminated by signal (SIGTERM)." in reels_text
+
+
+def test_stories_and_highlights_summary_include_per_user_and_per_highlight_stats(
+    tmp_path: Path,
+) -> None:
+    stories_summary = tmp_path / "stories_summary.txt"
+    ig_stories_auto.write_story_summary(
+        stories_summary,
+        status="interrupted",
+        target_url="https://www.instagram.com/",
+        stories_by_user={
+            "alice": [
+                {
+                    "url": "https://www.instagram.com/stories/alice/1/",
+                    "status": "ok",
+                    "saved": 1,
+                    "expected": 1,
+                    "mismatch": False,
+                    "detail": "",
+                },
+                {
+                    "url": "https://www.instagram.com/stories/alice/2/",
+                    "status": "ok",
+                    "saved": 2,
+                    "expected": 2,
+                    "mismatch": False,
+                    "detail": "",
+                },
+            ],
+            "bob": [
+                {
+                    "url": "https://www.instagram.com/stories/bob/1/",
+                    "status": "ok",
+                    "saved": 1,
+                    "expected": 1,
+                    "mismatch": False,
+                    "detail": "",
+                },
+                {
+                    "url": "https://www.instagram.com/stories/bob/2/",
+                    "status": "error",
+                    "saved": 0,
+                    "expected": 1,
+                    "mismatch": True,
+                    "detail": "failed",
+                },
+            ],
+        },
+        total_stories=3,
+        total_saved_media=4,
+        total_expected_media=5,
+        warnings_count=0,
+        errors_count=1,
+        mismatches_count=1,
+        note="Interrupted by user (Ctrl+C).",
+        skipped_ads=2,
+        elapsed_seconds=125,
+    )
+    stories_text = stories_summary.read_text(encoding="utf-8")
+    assert "Summary:" in stories_text
+    assert "Status: interrupted (elapsed: 2m 05s)" in stories_text
+    assert (
+        "Downloaded: 3 stories across 2 users, 4 media files (expected 5 — MISMATCH)"
+        in stories_text
+    )
+    assert "Skipped ads: 2" in stories_text
+    assert "Per user:" in stories_text
+    assert "- @alice: 2 stories, 3 media files" in stories_text
+    assert "- @bob: 1 story, 1 media file, 1 failed" in stories_text
+    assert "Issues: 0 warnings, 1 error, 1 mismatch" in stories_text
+    assert "Note: Interrupted by user (Ctrl+C)." in stories_text
+
+    hl_summary = tmp_path / "highlights_summary.txt"
+    ig_highlights_auto.write_highlights_summary(
+        hl_summary,
+        status="completed",
+        target_url="https://www.instagram.com/demo_user/",
+        highlights_completed=1,
+        total_highlights=1,
+        total_slides=2,
+        total_saved_media=2,
+        total_expected_media=2,
+        warnings_count=0,
+        errors_count=0,
+        mismatches_count=0,
+        slides_by_highlight={
+            "123": {
+                "title": "Travel",
+                "url": "https://www.instagram.com/stories/highlights/123/",
+                "slides": [
+                    {
+                        "index": 1,
+                        "timestamp": "1d",
+                        "status": "ok",
+                        "saved": 1,
+                        "expected": 1,
+                        "mismatch": False,
+                        "detail": "",
+                    },
+                    {
+                        "index": 2,
+                        "timestamp": "1d",
+                        "status": "ok",
+                        "saved": 1,
+                        "expected": 1,
+                        "mismatch": False,
+                        "detail": "",
+                    },
+                ],
+            }
+        },
+        elapsed_seconds=65,
+    )
+    hl_text = hl_summary.read_text(encoding="utf-8")
+    assert "Status: completed (elapsed: 1m 05s)" in hl_text
+    assert (
+        "Downloaded: 1/1 highlight, 2 slides, 2 media files (expected 2 — MATCH)"
+        in hl_text
+    )
+    assert "Per highlight:" in hl_text
+    assert "- Travel: 2 slides, 2 media files" in hl_text
+
+
+@pytest.mark.parametrize(
+    "module",
+    [ig_posts_auto, ig_reels_auto, ig_stories_auto, ig_highlights_auto],
+)
+def test_scripts_have_sigterm_and_finally_summary_safeguards(module: Any) -> None:
+    src = inspect.getsource(module.run_automation)
+    assert "Terminated by signal (SIGTERM)." in src
+    assert 'if not summary_state["finalized"]:' in src

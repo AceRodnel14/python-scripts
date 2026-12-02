@@ -210,6 +210,25 @@ def extract_story_username(url: str) -> str:
     return "unknown"
 
 
+def format_duration(seconds: int) -> str:
+    """Format a non-negative duration in seconds as a human-readable string."""
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes > 0:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def pluralize(count: int, singular: str, plural: str | None = None) -> str:
+    """Return singular or plural noun for count."""
+    if count == 1:
+        return f"{count} {singular}"
+    return f"{count} {plural or singular + 's'}"
+
+
 def write_story_summary(
     summary_file: Path,
     *,
@@ -223,6 +242,8 @@ def write_story_summary(
     errors_count: int,
     mismatches_count: int,
     note: str = "",
+    skipped_ads: int = 0,
+    elapsed_seconds: int | None = None,
 ) -> None:
     """Atomically write the plain-text story summary file."""
     summary_file.parent.mkdir(parents=True, exist_ok=True)
@@ -256,6 +277,43 @@ def write_story_summary(
                     f"  - {entry['url']} [{entry['status']}] "
                     f"media: {entry['saved']}/{entry['expected']}{flag}{detail}"
                 )
+    status_line = f"  Status: {status}"
+    if elapsed_seconds is not None:
+        status_line += f" (elapsed: {format_duration(elapsed_seconds)})"
+    lines.extend(
+        [
+            "",
+            "Summary:",
+            status_line,
+            (
+                f"  Downloaded: {pluralize(total_stories, 'story', 'stories')} "
+                f"across {pluralize(len(stories_by_user), 'user')}, "
+                f"{pluralize(total_saved_media, 'media file')} "
+                f"(expected {total_expected_media} — {match_label})"
+            ),
+        ]
+    )
+    if skipped_ads > 0:
+        lines.append(f"  Skipped ads: {skipped_ads}")
+    if stories_by_user:
+        lines.append("  Per user:")
+        for user, entries in stories_by_user.items():
+            user_label = user if user == "unknown" else f"@{user}"
+            user_downloaded = sum(1 for e in entries if e.get("status") != "error")
+            user_media = sum(int(e.get("saved", 0)) for e in entries)
+            user_failed = sum(1 for e in entries if e.get("status") == "error")
+            failed_note = f", {user_failed} failed" if user_failed > 0 else ""
+            lines.append(
+                f"    - {user_label}: {pluralize(user_downloaded, 'story', 'stories')}, "
+                f"{pluralize(user_media, 'media file')}{failed_note}"
+            )
+    lines.append(
+        f"  Issues: {pluralize(warnings_count, 'warning')}, "
+        f"{pluralize(errors_count, 'error')}, "
+        f"{pluralize(mismatches_count, 'mismatch', 'mismatches')}"
+    )
+    if note:
+        lines.append(f"  Note: {note}")
     tmp_path = summary_file.with_suffix(summary_file.suffix + ".tmp")
     tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     os.replace(tmp_path, summary_file)
@@ -1056,10 +1114,12 @@ def run_automation(args: argparse.Namespace) -> int:
         return 2
 
     keep_chrome_open = False
+    interrupt_state = {"note": "Interrupted by user (Ctrl+C)."}
     prev_term_handler = None
     if hasattr(signal, "SIGTERM"):
 
         def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            interrupt_state["note"] = "Terminated by signal (SIGTERM)."
             raise KeyboardInterrupt
 
         prev_term_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -1074,7 +1134,11 @@ def run_automation(args: argparse.Namespace) -> int:
     errors: list[str] = []
     mismatches: list[str] = []
 
+    summary_state = {"finalized": False}
+
     def flush_summary(status: str, note: str = "") -> None:
+        if status != "running":
+            summary_state["finalized"] = True
         write_story_summary(
             args.summary_file,
             status=status,
@@ -1087,6 +1151,8 @@ def run_automation(args: argparse.Namespace) -> int:
             errors_count=len(errors),
             mismatches_count=len(mismatches),
             note=note,
+            skipped_ads=skipped_ads,
+            elapsed_seconds=int(time.monotonic() - started_at),
         )
 
     flush_summary("running")
@@ -1547,8 +1613,8 @@ def run_automation(args: argparse.Namespace) -> int:
                     notify(msg)
                     return 1
     except KeyboardInterrupt:
-        flush_summary("interrupted", note="Interrupted by user.")
-        log.info("Interrupted by user.")
+        flush_summary("interrupted", note=interrupt_state["note"])
+        log.info(interrupt_state["note"])
         return 130
     except (PlaywrightError, OSError, RuntimeError) as err:
         flush_summary("error", note=f"{type(err).__name__}: {err}")
@@ -1558,6 +1624,11 @@ def run_automation(args: argparse.Namespace) -> int:
         )
         return 1
     finally:
+        if not summary_state["finalized"]:
+            try:
+                flush_summary("interrupted", note=interrupt_state["note"])
+            except OSError:
+                pass
         if prev_term_handler is not None and hasattr(signal, "SIGTERM"):
             signal.signal(signal.SIGTERM, prev_term_handler)
         if not keep_chrome_open:
