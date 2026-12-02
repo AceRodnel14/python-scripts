@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import os
 import signal
 import subprocess
@@ -596,3 +597,27 @@ def test_is_story_ad_detects_synced_ad_and_rejects_mismatched_stale_header(
         lambda _p: ig_stories_auto.StoryHeaderState("lightsbyfgi", True, False),
     )
     assert ig_stories_auto.is_story_ad(AdPage()) is True
+
+
+@pytest.mark.parametrize(
+    "module",
+    [ig_posts_auto, ig_reels_auto, ig_stories_auto, ig_highlights_auto],
+)
+def test_restore_default_download_behavior(module: Any) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeCdpSession:
+        def send(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            calls.append((method, params))
+            return {}
+
+    class FakeBrowser:
+        def new_browser_cdp_session(self) -> FakeCdpSession:
+            return FakeCdpSession()
+
+    cdp = module.restore_default_download_behavior(FakeBrowser())
+    assert isinstance(cdp, FakeCdpSession)
+    assert calls == [("Browser.setDownloadBehavior", {"behavior": "default"})]
+    assert "restore_default_download_behavior(" in inspect.getsource(
+        module.run_automation
+    )

@@ -554,6 +554,18 @@ def ensure_chrome(
     raise RuntimeError(f"Chrome did not open CDP port at {cdp_url} within 20s")
 
 
+def restore_default_download_behavior(browser: Any) -> Any:
+    """Restore Chrome's native download folder and filename handling after CDP attach.
+
+    Playwright's connect_over_cdp overrides Browser.setDownloadBehavior to save
+    downloads into a temporary directory with UUID filenames, bypassing the
+    Media Downloader extension's filename format and Downloads folder.
+    """
+    cdp = browser.new_browser_cdp_session()
+    cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
+    return cdp
+
+
 def maybe_load_extension(browser: Any, ext_dir: Path | None) -> None:
     """Load unpacked media-downloader extension if ext_dir has manifest.json."""
     if ext_dir is None or not (ext_dir / "manifest.json").is_file():
@@ -1073,6 +1085,7 @@ def run_automation(args: argparse.Namespace) -> int:
                 context = (
                     browser.contexts[0] if browser.contexts else browser.new_context()
                 )
+                _download_cdp = restore_default_download_behavior(browser)
                 env_ext = os.environ.get("EXTENSION_DIR", "").strip()
                 ext_dir = (
                     None

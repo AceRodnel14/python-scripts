@@ -425,6 +425,18 @@ def ensure_chrome(
     )
 
 
+def restore_default_download_behavior(browser: Any) -> Any:
+    """Restore Chrome's native download folder and filename handling after CDP attach.
+
+    Playwright's connect_over_cdp overrides Browser.setDownloadBehavior to save
+    downloads into a temporary directory with UUID filenames, bypassing the
+    Media Downloader extension's filename format and Downloads folder.
+    """
+    cdp = browser.new_browser_cdp_session()
+    cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
+    return cdp
+
+
 def check_media_downloader_extension_entries(
     extensions: list[dict[str, Any]],
 ) -> tuple[bool, str]:
@@ -1110,8 +1122,7 @@ def run_automation(args: argparse.Namespace) -> int:
                 context.on("console", on_console)
                 context.on("weberror", on_weberror)
 
-                cdp = browser.new_browser_cdp_session()
-                cdp.send("Browser.setDownloadBehavior", {"behavior": "default"})
+                cdp = restore_default_download_behavior(browser)
 
                 env_ext = os.environ.get("EXTENSION_DIR", "").strip()
                 ext_dir = (
