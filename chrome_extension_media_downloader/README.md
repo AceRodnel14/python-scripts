@@ -226,6 +226,10 @@ A profile URL opens its Photos grid and scans posts by that account. Omit `--max
 
 The scan ends after four scroll attempts that each go 10 seconds without a change in scroll position or tile links. It continues sooner when the grid moves or new tiles appear.
 
+Downloads default to batches of five attempted posts. Inside a batch, the worker waits a random 5–30 seconds between photos, including photos in the same post. Before the next batch, it waits a random 5–10 minutes in place of the short delay. Completed posts skipped from a checkpoint do not count toward the batch. Delays appear in the live log and summary, and you can pause while waiting. The worker finishes as soon as it reaches the run's limit or runs out of work.
+
+Open **Download pacing** in the launcher to change these values. Both entry points also accept `--batch-size`, `--item-delay-min` and `--item-delay-max` in seconds, and `--delay-min` and `--delay-max` in minutes. Set both ends of a range to the same value for a fixed wait, or set both to `0` to disable that wait.
+
 For a profile run, check **Include reposts with photos** in the launcher to include official reposts. The box starts unchecked. With it enabled, the downloader checks the profile's Posts tab for reposted photos, then uses the Photos grid for additional posts. Either source can reach the run's limits. When a repost is selected, the original post's photos are saved and its post ID is recorded in the profile's checkpoint. Use `--include-reposts` when running the worker directly.
 
 Profile runs save progress in `.state/x_photos_<handle>.json` beside the script. Press **Ctrl+C** to pause after the current photo finishes. On rerun, the script scans from the top for new posts, skips completed posts, and retries unfinished photos. Progress remains after a full run so the same command can catch future posts. Use `--state-dir` to keep an independent record. Direct post and photo commands save on each invocation.

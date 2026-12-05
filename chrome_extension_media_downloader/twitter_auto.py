@@ -22,6 +22,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import (
     Button,
     Checkbox,
+    Collapsible,
     Footer,
     Header,
     Input,
@@ -52,6 +53,8 @@ class TwitterAutoApp(App[int]):
     #setup-view { height: 1fr; padding: 1 2; }
     #env-info { color: $text-muted; margin-bottom: 1; }
     #setup-view Label { margin-top: 1; }
+    .pacing-range { height: auto; }
+    .pacing-range Input { width: 1fr; }
     #setup-controls, #run-controls { height: auto; margin: 1 0; }
     #setup-controls Button, #run-controls Button { margin-right: 1; }
     #validation { color: $error; height: auto; }
@@ -72,12 +75,14 @@ class TwitterAutoApp(App[int]):
         initial_url: str = "",
         max_posts: int | None = None,
         limit: int | None = None,
+        pacing: twitter_posts_auto.DownloadPacing = twitter_posts_auto.DEFAULT_PACING,
     ) -> None:
         super().__init__()
         self.settings = ig_auto.load_dotenv_dict(ig_auto.DEFAULT_ENV_FILE) | os.environ
         self.initial_url = initial_url or self.settings.get("X_URL", "")
         self.initial_max_posts = str(max_posts) if max_posts is not None else ""
         self.initial_limit = str(limit) if limit is not None else ""
+        self.initial_pacing = pacing
         self.log_file = output_dir / "twitter_posts_auto.log"
         self.summary_file = output_dir / "twitter_posts_auto_summary.txt"
         self.pause_file = output_dir / "pause"
@@ -123,6 +128,35 @@ class TwitterAutoApp(App[int]):
                 type="integer",
                 id="photo-limit",
             )
+            with Collapsible(title="Download pacing", collapsed=True, id="pacing"):
+                yield Label("Posts per batch")
+                yield Input(
+                    str(self.initial_pacing.batch_size), type="integer", id="batch-size"
+                )
+                yield Label("Photo delay in seconds (min / max)")
+                with Horizontal(classes="pacing-range"):
+                    yield Input(
+                        str(self.initial_pacing.item_delay_min),
+                        type="integer",
+                        id="item-delay-min",
+                    )
+                    yield Input(
+                        str(self.initial_pacing.item_delay_max),
+                        type="integer",
+                        id="item-delay-max",
+                    )
+                yield Label("Batch delay in minutes (min / max)")
+                with Horizontal(classes="pacing-range"):
+                    yield Input(
+                        str(self.initial_pacing.delay_min),
+                        type="integer",
+                        id="delay-min",
+                    )
+                    yield Input(
+                        str(self.initial_pacing.delay_max),
+                        type="integer",
+                        id="delay-max",
+                    )
             yield Checkbox(
                 "Use one Chrome tab for profile runs", value=True, id="single-tab"
             )
@@ -181,6 +215,20 @@ class TwitterAutoApp(App[int]):
             "#include-reposts", Checkbox
         ).value and twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path):
             flags.append("--include-reposts")
+        pacing_values = {}
+        for name in twitter_posts_auto.PACING_ARGUMENTS:
+            option = name.replace("_", "-")
+            value = self.query_one(f"#{option}", Input).value.strip()
+            default = getattr(twitter_posts_auto.DEFAULT_PACING, name)
+            try:
+                pacing_values[name] = int(value) if value else default
+            except ValueError as err:
+                raise ValueError(
+                    "Enter whole numbers for the download pacing settings."
+                ) from err
+            if pacing_values[name] != default:
+                flags.extend((f"--{option}", str(pacing_values[name])))
+        twitter_posts_auto.DownloadPacing(**pacing_values)
         return url, flags
 
     def _validate_setup(self) -> None:
@@ -404,18 +452,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--url", default="", help="initial X URL")
     parser.add_argument("--max-posts", type=int, help="initial post limit")
     parser.add_argument("--limit", type=int, help="initial photo limit")
+    twitter_posts_auto.add_pacing_arguments(parser)
     parser.add_argument(
         "--login", action="store_true", help="check X sign-in in Chrome and exit"
     )
     args = parser.parse_args(argv)
     if args.login:
         return launch_login_check("x", ig_auto.DEFAULT_ENV_FILE)
+    try:
+        pacing = twitter_posts_auto.DownloadPacing.from_args(args)
+    except ValueError as err:
+        parser.error(str(err))
     with TemporaryDirectory(prefix="twitter-auto-") as output_dir:
         app = TwitterAutoApp(
             Path(output_dir),
             initial_url=args.url,
             max_posts=args.max_posts,
             limit=args.limit,
+            pacing=pacing,
         )
         return int(app.run() or 0)
 

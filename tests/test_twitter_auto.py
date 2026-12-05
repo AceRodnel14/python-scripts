@@ -2,13 +2,137 @@ import asyncio
 import sys
 from argparse import Namespace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from textual.containers import VerticalScroll
-from textual.widgets import Button, Checkbox, Input, RichLog
+from textual.widgets import Button, Checkbox, Collapsible, Input, RichLog
 
 from chrome_extension_media_downloader import twitter_auto, twitter_posts_auto
+
+
+def test_x_pacing_controls_validate_and_pass_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(twitter_auto.ig_auto, "load_dotenv_dict", lambda _path: {})
+    app = twitter_auto.TwitterAutoApp(tmp_path, initial_url="https://x.com/NASA")
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 44)) as pilot:
+            assert app.query_one("#pacing", Collapsible).collapsed
+            batch_size = app.query_one("#batch-size", Input)
+            assert batch_size.value == "5"
+            batch_size.value = "3"
+            photo_max = app.query_one("#item-delay-max", Input)
+            photo_max.value = "4"
+            await pilot.pause()
+            assert app.query_one("#start", Button).disabled
+
+            app.query_one("#item-delay-min", Input).value = "0"
+            app.query_one("#delay-min", Input).value = "2"
+            app.query_one("#delay-max", Input).value = "2"
+            await pilot.pause()
+            assert not app.query_one("#start", Button).disabled
+            assert app._read_setup()[1] == [
+                "--single-tab",
+                "--batch-size",
+                "3",
+                "--item-delay-min",
+                "0",
+                "--item-delay-max",
+                "4",
+                "--delay-min",
+                "2",
+                "--delay-max",
+                "2",
+            ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("pause_at_batch", "max_posts", "expected_next_batch"),
+    [(False, None, True), (True, None, False), (False, 2, False)],
+)
+def test_x_pacing_between_photos_and_batches(
+    pause_at_batch: bool,
+    max_posts: int | None,
+    expected_next_batch: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    events = []
+    paused = False
+    profile = "https://x.com/NASA"
+    posts = [f"{profile}/status/{post_id}" for post_id in range(100, 104)]
+    checkpoint = twitter_posts_auto.Checkpoint(tmp_path / "state.json", {"101": None})
+
+    def photos(_page, target, _timeout):
+        count = 2 if target.url == posts[0] else 1
+        return [f"{target.url}/photo/{index + 1}" for index in range(count)]
+
+    def download(_page, url, _timeout):
+        events.append(url)
+        return "Saved photo.jpg."
+
+    def wait(seconds, stop_check=None):
+        nonlocal paused
+        events.append(seconds)
+        if pause_at_batch and seconds == 120:
+            paused = True
+        return stop_check()
+
+    monkeypatch.setattr(twitter_posts_auto, "open_target", lambda *_args: None)
+    monkeypatch.setattr(twitter_posts_auto, "post_photos", photos)
+    monkeypatch.setattr(twitter_posts_auto, "open_photo", lambda *_args: None)
+    monkeypatch.setattr(twitter_posts_auto, "download_photo", download)
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader, "sleep_interruptible", wait
+    )
+    args = Namespace(
+        pacing=twitter_posts_auto.DownloadPacing(2, 7, 7, 2, 2),
+        timeout=5,
+        login_timeout=5,
+        limit=None,
+        max_posts=max_posts,
+        setup_only=False,
+        webhook_url=None,
+    )
+    progress = twitter_posts_auto.RunProgress(profile, tmp_path / "summary.txt")
+    targets = (twitter_posts_auto.PostTarget(post, True) for post in posts)
+
+    assert (
+        twitter_posts_auto.download_posts(
+            None,
+            targets,
+            args,
+            lambda: paused,
+            checkpoint=checkpoint,
+            progress=progress,
+        )
+        == 0
+    )
+
+    expected = [
+        f"{posts[0]}/photo/1",
+        7,
+        f"{posts[0]}/photo/2",
+        7,
+        f"{posts[2]}/photo/1",
+    ]
+    if max_posts is None:
+        expected.append(120)
+    if expected_next_batch:
+        expected.append(f"{posts[3]}/photo/1")
+    assert events == expected
+    assert progress.skipped == 1
+    if pause_at_batch:
+        assert "103" not in checkpoint.posts
+        assert progress.path.read_text(encoding="utf-8").startswith("Status: Paused\n")
 
 
 @pytest.mark.parametrize("load_after", [1, 8])

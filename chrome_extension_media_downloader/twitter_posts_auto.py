@@ -110,6 +110,50 @@ class PostTarget:
     expects_photo: bool
 
 
+PACING_ARGUMENTS = {
+    "batch_size": "posts to attempt per batch",
+    "item_delay_min": "minimum seconds between photo attempts",
+    "item_delay_max": "maximum seconds between photo attempts",
+    "delay_min": "minimum minutes between post batches",
+    "delay_max": "maximum minutes between post batches",
+}
+
+
+@dataclass(frozen=True)
+class DownloadPacing:
+    batch_size: int = 5
+    item_delay_min: int = 5
+    item_delay_max: int = 30
+    delay_min: int = 5
+    delay_max: int = 10
+
+    def __post_init__(self) -> None:
+        if self.batch_size < 1:
+            raise ValueError("Posts per batch must be at least 1.")
+        if not 0 <= self.item_delay_min <= self.item_delay_max:
+            raise ValueError("Photo delay must satisfy 0 ≤ minimum ≤ maximum seconds.")
+        if not 0 <= self.delay_min <= self.delay_max:
+            raise ValueError("Batch delay must satisfy 0 ≤ minimum ≤ maximum minutes.")
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> DownloadPacing:
+        return cls(**{name: getattr(args, name) for name in PACING_ARGUMENTS})
+
+
+DEFAULT_PACING = DownloadPacing()
+
+
+def add_pacing_arguments(parser: argparse.ArgumentParser) -> None:
+    for name, description in PACING_ARGUMENTS.items():
+        default = getattr(DEFAULT_PACING, name)
+        parser.add_argument(
+            f"--{name.replace('_', '-')}",
+            type=int,
+            default=default,
+            help=f"{description} (default {default})",
+        )
+
+
 @dataclass
 class RunProgress:
     url: str
@@ -441,6 +485,21 @@ def notify_discord(args: argparse.Namespace, status: str, detail: str) -> None:
         logging.warning("Discord webhook URL is invalid.")
 
 
+def wait_for_download_delay(
+    seconds: int,
+    reason: str,
+    progress: RunProgress,
+    pause_requested: Callable[[], bool],
+) -> bool:
+    """Report a pacing delay and return whether it was paused."""
+    if seconds:
+        duration = media_downloader.format_duration(seconds)
+        message = f"Waiting {duration} {reason}."
+        print(message, flush=True)
+        progress.update("Waiting", message)
+    return media_downloader.sleep_interruptible(seconds, stop_check=pause_requested)
+
+
 def download_posts(
     page: Page,
     posts: Iterator[PostTarget],
@@ -456,6 +515,8 @@ def download_posts(
     progress = progress if progress is not None else RunProgress("")
     progress.update("Scanning", "Looking for unfinished posts.")
     history = checkpoint.posts if checkpoint else {}
+    pacing: DownloadPacing = args.pacing
+    photo_delay_due = False
     for target in posts:
         if pause_requested():
             break
@@ -465,6 +526,19 @@ def download_posts(
             progress.skipped += 1
             progress.update("Scanning", "Looking for unfinished posts.")
             continue
+        if progress.attempted and progress.attempted % pacing.batch_size == 0:
+            minutes = media_downloader.choose_row_delay_minutes(
+                pacing.delay_min, pacing.delay_max
+            )
+            if minutes:
+                if wait_for_download_delay(
+                    minutes * 60,
+                    "before the next post batch",
+                    progress,
+                    pause_requested,
+                ):
+                    break
+                photo_delay_due = False
         progress.attempted += 1
         print(f"Post {progress.attempted}: {post}", flush=True)
         progress.update(
@@ -493,6 +567,15 @@ def download_posts(
                 if index in confirmed:
                     continue
                 photo = indexed[index]
+                if photo_delay_due:
+                    seconds = media_downloader.choose_item_delay_seconds(
+                        pacing.item_delay_min, pacing.item_delay_max
+                    )
+                    if wait_for_download_delay(
+                        seconds, "before the next photo", progress, pause_requested
+                    ):
+                        break
+                photo_delay_due = True
                 progress.update(
                     "Running", f"Opening {photo}\nSign in in Chrome if X prompts you."
                 )
@@ -732,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         help="maximum number of unfinished posts to attempt this run",
     )
+    add_pacing_arguments(parser)
     parser.add_argument(
         "--state-dir",
         type=Path,
@@ -789,6 +873,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("provide --url or set X_URL in .env")
     try:
         args.url = normalize_target(args.url)
+        args.pacing = DownloadPacing.from_args(args)
     except ValueError as err:
         parser.error(str(err))
     if args.limit is not None and args.limit < 1:
