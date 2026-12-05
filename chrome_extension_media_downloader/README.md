@@ -12,6 +12,15 @@ Playwright automation scripts for Linux / WSL that drive the **Media Downloader*
 
 All Instagram scripts share the same `.env` file (`IG_URL`, `IG_DISCORD_WEBHOOK_URL`, `IG_CHROME_PROFILE_DIR`, `IG_CDP_PORT`, plus legacy unprefixed fallbacks), verify that the **Media Downloader** extension is installed and enabled in Chrome before navigating to Instagram (exiting immediately if missing or disabled), overwrite their own `.log` and `_summary.txt` files each run (updated atomically after every download), and send optional Discord webhook notifications on completion, warnings, media-count mismatches, download failures, stuck downloads, login redirects, or page/network errors.
 
+## Check your Chrome sign-in
+
+```bash
+uv run chrome_extension_media_downloader/ig_auto.py --login
+uv run chrome_extension_media_downloader/twitter_auto.py --login
+```
+
+Each command uses that site's Chrome profile and debugging port from `.env`. If the site prompts you, sign in in visible Chrome. The command verifies the signed-in page and exits. It closes the tab it opened in an existing browser, or closes the Chrome instance it started. The check waits up to five minutes for sign-in.
+
 ---
 
 ## Prerequisites & Setup (Linux / WSL)
@@ -184,3 +193,45 @@ uv run chrome_extension_media_downloader/ig_select.py \
 1. **Manual Add (in TUI)**: Paste newline-separated post/reel URLs (e.g. `https://www.instagram.com/<user>/p/<code>/` or `https://www.instagram.com/<user>/reel/<code>/`) into the **Manual Add** box and click **Add Pasted URLs to JSON List** — URLs are automatically normalized, deduplicated, and merged into `chrome_extension_media_downloader/lists/<user>.json` (git-ignored).
 2. **Select in Chrome**: Click **Open Chrome & Select** and click **`+`** in the top-left corner of any post/reel tile (it turns into a green **`✓ #N`** with a green outline and immediately saves to the JSON list; clicking **`✓`** removes it; clicking the tile itself still opens the post normally, and the bottom-left HUD offers **`+ Add Current Post`** while previewing).
 3. **Download in the same Chrome window**: Click **`Start Download`** in Chrome's floating bar, press `d` in the TUI, or click **Download List Now** on the Setup screen. Pending URLs are downloaded in batches of 5 (5–30s random delay between posts, 5–10m random delay between batches). Completed items stay recorded inside `lists/<user>.json` (showing **`✓ Done`** in Chrome), so adding new URLs later skips already-downloaded posts automatically unless you check **Start fresh** (`--fresh`).
+
+---
+
+## Download X photos with `twitter_auto.py`
+
+Run from the repository root in WSL or Linux with a desktop display:
+
+```bash
+uv run chrome_extension_media_downloader/twitter_auto.py
+
+# Pre-fill a target and post limit
+uv run chrome_extension_media_downloader/twitter_auto.py --url https://x.com/NASA --max-posts 3
+```
+
+The interactive launcher reads the same `.env` as `twitter_posts_auto.py`. Enter a target URL and optional limits, then select **Start**. The live log appears on the left and the live summary on the right. Both follow new output at the bottom and hold their scroll position while you read earlier lines. Turn off **Show live log alongside summary** for a full-width summary. On a profile run, press **p** to pause after the current photo, then press **r** to set up another run and start again with the same URL. The launcher uses one Chrome tab by default.
+
+The same downloader is available directly from the command line:
+
+```bash
+# Try up to 20 unfinished posts from a profile's Photos tab
+uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/NASA --max-posts 20
+
+# Try three unfinished posts in one tab using the existing Chrome debugging port
+uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/NASA --single-tab --max-posts 3 --cdp-port 9223
+
+# Save the photos in a specific post
+uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/HANDLE/status/POST_ID
+```
+
+A profile URL opens its Photos grid and scans posts by that account. Omit `--max-posts` to process every photo post the grid makes available. `--max-posts` counts attempted posts, including failures. Use `--limit` to cap individual photos instead. A `/status/POST_ID/photo/N` URL selects a single photo. The extension controls filenames and the location, usually `~/Downloads/x.com/`.
+
+The scan ends after four scroll attempts that each go 10 seconds without a change in scroll position or tile links. It continues sooner when the grid moves or new tiles appear.
+
+For a profile run, check **Include reposts with photos** in the launcher to include official reposts. The box starts unchecked. With it enabled, the downloader checks the profile's Posts tab for reposted photos, then uses the Photos grid for additional posts. Either source can reach the run's limits. When a repost is selected, the original post's photos are saved and its post ID is recorded in the profile's checkpoint. Use `--include-reposts` when running the worker directly.
+
+Profile runs save progress in `.state/x_photos_<handle>.json` beside the script. Press **Ctrl+C** to pause after the current photo finishes. On rerun, the script scans from the top for new posts, skips completed posts, and retries unfinished photos. Progress remains after a full run so the same command can catch future posts. Use `--state-dir` to keep an independent record. Direct post and photo commands save on each invocation.
+
+Chrome opens visibly with a dedicated profile at `~/.mediadownloader-x-chrome-profile` and listens on `127.0.0.1:9223`. The script loads the unpacked extension from `~/chrome-extensions/media-downloader`. By default a profile run keeps a tab for the grid and a tab for posts. With `--single-tab` it scans first, then downloads in that same tab. It reuses a matching Photos grid already open in Chrome or creates one temporary tab. Chrome stays open so the profile can retain your X session. If X asks you to sign in, complete it in the Chrome window. Use `--setup-only` to leave a sign-in tab open before downloading.
+
+`twitter_posts_auto.py` reads the `.env` file beside the script. Set `X_URL` to omit `--url` and `X_CDP_PORT` to set the debugging port. The profile comes from `X_CHROME_PROFILE_DIR`, then `CHROME_PROFILE_DIR`, then the dedicated X profile path above. When attaching to a browser that is already open, the debugging port selects its profile. Set `EXTENSION_DIR` to use a different unpacked extension folder.
+
+Set `X_DISCORD_WEBHOOK_URL` to receive X download summaries when a run finishes, pauses, or fails. If it is empty, the script uses `DISCORD_WEBHOOK_URL`. CLI flags (`--url`, `--cdp-port`, `--profile-dir`, `--extension-dir`, and `--webhook-url`) override their `.env` values.

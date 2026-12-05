@@ -12,6 +12,7 @@ Use Python 3.11 or newer and run these commands from the repository root. uv ins
 | --- | --- |
 | [File organizer](file_organizer/README.md) | `uv run --no-dev python file_organizer/categorize_files.py --help` |
 | [Instagram auto-downloaders](chrome_extension_media_downloader/README.md) | `uv run chrome_extension_media_downloader/ig_auto.py` |
+| [X photo downloader](chrome_extension_media_downloader/README.md#download-x-photos-with-twitter_autopy) | `uv run chrome_extension_media_downloader/twitter_auto.py` |
 | [Immich album folders](immich_tools/README.md) | `uv run --no-dev python immich_tools/create_subdirs_for_albums.py --help` |
 | [Jira worklog export](jira_worklog_export/README.md) | `uv run --no-dev --group jira python jira_worklog_export/export.py --help` |
 | [File listings](list_files/README.md) | `uv run --no-dev --group textual python list_files/list_files_by_date.py --help` |

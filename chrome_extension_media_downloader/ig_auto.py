@@ -54,6 +54,11 @@ from textual.widgets import (
     Static,
 )
 
+if __package__:
+    from .login_check import launch_login_check
+else:
+    from login_check import launch_login_check
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ENV_FILE = SCRIPT_DIR / ".env"
 DEFAULT_STATE_DIR = SCRIPT_DIR / ".state"
@@ -998,12 +1003,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ENV_FILE,
         help=f"Path to .env file (default: {DEFAULT_ENV_FILE}).",
     )
+    parser.add_argument(
+        "--login",
+        action="store_true",
+        help="check Instagram sign-in in Chrome and exit",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.login:
+        return launch_login_check("ig", args.env_file)
     app = IgAutoApp(initial_url=args.url, env_file=args.env_file)
     result = app.run()
     return int(result) if isinstance(result, int) else 0
