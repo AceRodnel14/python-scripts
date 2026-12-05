@@ -23,6 +23,7 @@ from chrome_extension_media_downloader import (
 def test_ig_auto_default_url_is_empty_input_with_home_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("IG_URL", raising=False)
     monkeypatch.delenv("URL", raising=False)
     empty_env = tmp_path / ".env"
     empty_env.write_text("URL=\n", encoding="utf-8")
@@ -58,6 +59,7 @@ def test_ig_auto_default_url_is_empty_input_with_home_fallback(
 def test_ig_auto_copy_buttons_copy_log_and_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("IG_URL", raising=False)
     monkeypatch.delenv("URL", raising=False)
     monkeypatch.setattr(ig_auto, "copy_text_to_system_clipboard", lambda _text: False)
     empty_env = tmp_path / ".env"
@@ -376,6 +378,7 @@ def test_sleep_interruptible_stops_on_pause_check(module: Any) -> None:
 def test_ig_auto_shows_checkpoint_banner_and_fresh_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("IG_URL", raising=False)
     monkeypatch.delenv("URL", raising=False)
     empty_env = tmp_path / ".env"
     empty_env.write_text("URL=\n", encoding="utf-8")
@@ -486,6 +489,7 @@ def test_close_launched_chrome_terminates_and_escalates(
 def test_ig_auto_terminate_child_group_kills_entire_process_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("IG_URL", raising=False)
     monkeypatch.delenv("URL", raising=False)
     empty_env = tmp_path / ".env"
     empty_env.write_text("URL=\n", encoding="utf-8")
@@ -627,6 +631,7 @@ def test_restore_default_download_behavior(module: Any) -> None:
 def test_ig_auto_live_tail_auto_scrolls_and_respects_manual_scroll_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("IG_URL", raising=False)
     monkeypatch.delenv("URL", raising=False)
     empty_env = tmp_path / ".env"
     empty_env.write_text("URL=\n", encoding="utf-8")

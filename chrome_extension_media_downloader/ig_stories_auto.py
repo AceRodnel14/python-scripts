@@ -373,6 +373,29 @@ def load_dotenv(path: Path) -> dict[str, str]:
     return loaded
 
 
+def resolve_cdp_port(cli_port: int | None) -> int:
+    """Resolve CDP port from CLI arg, IG_CDP_PORT / CDP_PORT env var, or CDP_PORT_DEFAULT."""
+    if cli_port is not None:
+        port = cli_port
+    else:
+        raw = (
+            os.environ.get("IG_CDP_PORT", "").strip()
+            or os.environ.get("CDP_PORT", "").strip()
+        )
+        if raw:
+            try:
+                port = int(raw)
+            except ValueError as err:
+                raise ValueError(
+                    f"Invalid IG_CDP_PORT={raw!r}; expected integer."
+                ) from err
+        else:
+            port = CDP_PORT_DEFAULT
+    if not (1 <= port <= 65535):
+        raise ValueError(f"CDP port must be between 1 and 65535 (got {port}).")
+    return port
+
+
 def send_discord(webhook_url: str | None, message: str, dry_run: bool = False) -> bool:
     """Post a message to a Discord webhook. Returns True on success."""
     if dry_run:
@@ -1079,13 +1102,22 @@ def run_automation(args: argparse.Namespace) -> int:
     webhook_url = (
         args.webhook_url
         if args.webhook_url is not None
-        else os.environ.get("DISCORD_WEBHOOK_URL", "")
+        else (
+            os.environ.get("IG_DISCORD_WEBHOOK_URL", "").strip()
+            or os.environ.get("DISCORD_WEBHOOK_URL", "")
+        )
     ).strip() or None
 
     def notify(msg: str) -> None:
         send_discord(webhook_url, msg, dry_run=args.dry_run)
 
-    env_url = os.environ.get("URL", "").strip()
+    try:
+        cdp_port = resolve_cdp_port(args.cdp_port)
+    except ValueError as err:
+        log.error("%s", err)
+        return 2
+
+    env_url = os.environ.get("IG_URL", "").strip() or os.environ.get("URL", "").strip()
     start_url = (args.url or env_url or DEFAULT_START_URL).strip()
     start_kind = classify_url(start_url)
     if start_kind not in ("home", "profile", "story"):
@@ -1094,7 +1126,10 @@ def run_automation(args: argparse.Namespace) -> int:
         notify(f"❌ {msg}")
         return 2
 
-    env_profile = os.environ.get("CHROME_PROFILE_DIR", "").strip()
+    env_profile = (
+        os.environ.get("IG_CHROME_PROFILE_DIR", "").strip()
+        or os.environ.get("CHROME_PROFILE_DIR", "").strip()
+    )
     profile_dir = (
         args.profile_dir
         if args.profile_dir is not None
@@ -1105,7 +1140,7 @@ def run_automation(args: argparse.Namespace) -> int:
 
     try:
         cdp_url, chrome_proc = ensure_chrome(
-            args.chrome_bin, profile_dir, args.cdp_host, args.cdp_port
+            args.chrome_bin, profile_dir, args.cdp_host, cdp_port
         )
     except (OSError, RuntimeError) as err:
         msg = f"Failed to start Chrome: {err}"
@@ -1649,14 +1684,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--url",
         default=None,
         help=(
-            "Starting Instagram URL (overrides URL in .env; defaults to "
+            "Starting Instagram URL (overrides IG_URL in .env; defaults to "
             "https://www.instagram.com/). Supports home, user profile, or /stories/... URLs."
         ),
     )
     parser.add_argument(
         "--webhook-url",
         default=None,
-        help="Discord webhook URL (overrides DISCORD_WEBHOOK_URL in .env; leave empty to disable).",
+        help="Discord webhook URL (overrides IG_DISCORD_WEBHOOK_URL in .env; leave empty to disable).",
     )
     parser.add_argument(
         "--dry-run",
@@ -1668,7 +1703,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            f"Chrome user-data-dir (overrides CHROME_PROFILE_DIR in .env; "
+            f"Chrome user-data-dir (overrides IG_CHROME_PROFILE_DIR in .env; "
             f"default: {DEFAULT_PROFILE_DIR})."
         ),
     )
@@ -1685,8 +1720,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cdp-port",
         type=int,
-        default=CDP_PORT_DEFAULT,
-        help=f"CDP port (default: {CDP_PORT_DEFAULT}).",
+        default=None,
+        help=f"CDP port (overrides IG_CDP_PORT in .env; default: {CDP_PORT_DEFAULT}).",
     )
     parser.add_argument(
         "--extension-dir",

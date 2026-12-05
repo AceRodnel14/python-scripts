@@ -3,12 +3,14 @@
 Playwright automation scripts for Linux / WSL that drive the **Media Downloader** Chrome extension in a visible Chrome window:
 
 - **`ig_auto.py`** *(interactive TUI launcher)* — Prompts for a URL (pre-filled from `.env`), detects which script applies (asking you to pick Posts / Reels / Highlights / Stories for a profile URL), lets you choose **Verbose** (50/50 vertical split of live `.log` + live `_summary.txt`) or **Silent** (full-width live `_summary.txt`), and runs the chosen script.
+- **`ig_select.py`** *(standalone selective TUI)* — Opens a profile in visible Chrome (editable CDP port, default `9225`) with **`+`** / **`✓`** tile selectors, or lets you paste newline-separated post/reel URLs in a **Manual Add** box. Stores selections and per-item download status in a git-ignored JSON file under `chrome_extension_media_downloader/lists/<name>.json`, and downloads pending items in the **same Chrome window** in batches of 5 (`5–30s` between items, `5–10m` between batches).
+- **`ig_select_auto.py`** — Playwright CLI worker behind `ig_select.py` (supports `--mode select-and-download`, `--mode select`, and `--mode download`).
 - **`ig_stories_auto.py`** — Downloads available Instagram stories (from the home tray, a user profile, or a direct `/stories/...` URL), pausing/resuming each slide until `"Date set."` appears.
 - **`ig_posts_auto.py`** — Downloads all posts/media on an Instagram profile (`https://www.instagram.com/<user>/`) row-by-row (supports 3–5+ columns and partial final rows), waiting a randomized 5–30 second delay between posts and a randomized 5–10 whole-minute delay between rows until the last row finishes.
 - **`ig_reels_auto.py`** — Downloads all reels on an Instagram profile's Reels tab row-by-row (accepts either `https://www.instagram.com/<user>/`—automatically appending `/reels/`—or `https://www.instagram.com/<user>/reels/`) with the same randomized 5–30s per-reel and 5–10m per-row delays.
 - **`ig_highlights_auto.py`** — Downloads all highlights on an Instagram profile (`https://www.instagram.com/<user>/`, dynamically discovering all highlights via the carousel) or a single highlight (`https://www.instagram.com/stories/highlights/<id>/`), pausing/resuming each slide until `"Date set."` appears.
 
-All four scripts share the same `.env` file (`URL`, `DISCORD_WEBHOOK_URL`, `CHROME_PROFILE_DIR`), verify that the **Media Downloader** extension is installed and enabled in Chrome before navigating to Instagram (exiting immediately if missing or disabled), overwrite their own `.log` and `_summary.txt` files each run (updated atomically after every download), and send optional Discord webhook notifications on completion, warnings, media-count mismatches, download failures, stuck downloads, login redirects, or page/network errors.
+All Instagram scripts share the same `.env` file (`IG_URL`, `IG_DISCORD_WEBHOOK_URL`, `IG_CHROME_PROFILE_DIR`, `IG_CDP_PORT`, plus legacy unprefixed fallbacks), verify that the **Media Downloader** extension is installed and enabled in Chrome before navigating to Instagram (exiting immediately if missing or disabled), overwrite their own `.log` and `_summary.txt` files each run (updated atomically after every download), and send optional Discord webhook notifications on completion, warnings, media-count mismatches, download failures, stuck downloads, login redirects, or page/network errors.
 
 ---
 
@@ -51,13 +53,14 @@ cp chrome_extension_media_downloader/.env.sample chrome_extension_media_download
 Edit `.env`:
 
 ```dotenv
-URL=
-DISCORD_WEBHOOK_URL=
-CHROME_PROFILE_DIR=~/.mediadownloader-chrome-profile
+IG_URL=
+IG_DISCORD_WEBHOOK_URL=
+IG_CHROME_PROFILE_DIR=~/.mediadownloader-chrome-profile
+IG_CDP_PORT=9225
 EXTENSION_DIR=
 ```
 
-CLI flags (`--url`, `--webhook-url`, `--profile-dir`) always take precedence over `.env`.
+CLI flags (`--url`, `--webhook-url`, `--profile-dir`, `--cdp-port`) always take precedence over `.env`. Legacy unprefixed keys (`URL`, `DISCORD_WEBHOOK_URL`, `CHROME_PROFILE_DIR`, `CDP_PORT`) are still supported as fallbacks.
 
 ---
 
@@ -110,15 +113,16 @@ uv run chrome_extension_media_downloader/ig_posts_auto.py \
 
 | Flag | Description |
 | :--- | :--- |
-| `--url <URL>` | Target profile URL, e.g. `https://www.instagram.com/<user>/` (overrides `URL` in `.env`) |
+| `--url <URL>` | Target profile URL, e.g. `https://www.instagram.com/<user>/` (overrides `IG_URL` in `.env`) |
 | `--delay-min <min>` | Minimum randomized whole-minute delay between rows (default: `5`) |
 | `--delay-max <min>` | Maximum randomized whole-minute delay between rows (default: `10`) |
 | `--item-delay-min <sec>` | Minimum randomized whole-second delay between posts/reels in a row (default: `5`) |
 | `--item-delay-max <sec>` | Maximum randomized whole-second delay between posts/reels in a row (default: `30`) |
 | `--max-rows <N>` | Optional cap on the number of rows to process in this run |
 | `--dry-run` | Walk all rows and log actions without clicking download, sleeping, or posting to Discord |
-| `--webhook-url <URL>` | Override `DISCORD_WEBHOOK_URL` |
-| `--profile-dir <path>` | Override `CHROME_PROFILE_DIR` (default: `~/.mediadownloader-chrome-profile`) |
+| `--webhook-url <URL>` | Override `IG_DISCORD_WEBHOOK_URL` |
+| `--profile-dir <path>` | Override `IG_CHROME_PROFILE_DIR` (default: `~/.mediadownloader-chrome-profile`) |
+| `--cdp-port <port>` | Override `IG_CDP_PORT` (default: `9222`; `9225` for `ig_select*.py`) |
 | `--stuck-timeout <sec>` | Seconds to wait for a post's download toast before alerting Discord and exiting (default: `300`) |
 | `--log-file <path>` | Session log file, overwritten each run (default: `ig_posts_auto.log`) |
 | `--summary-file <path>` | Plain-text summary file, overwritten each run and updated after every download (default: `ig_posts_auto_summary.txt`) |
@@ -163,3 +167,20 @@ uv run chrome_extension_media_downloader/ig_highlights_auto.py \
 uv run chrome_extension_media_downloader/ig_highlights_auto.py \
   --url https://www.instagram.com/stories/highlights/<id>/
 ```
+
+---
+
+## Running `ig_select.py` (Selective Post/Reel Picker + Batched Downloader)
+
+```bash
+# Launch standalone TUI (defaults to CDP port 9225, editable in the TUI or via --cdp-port)
+uv run chrome_extension_media_downloader/ig_select.py
+
+# Or pre-fill a profile URL and port
+uv run chrome_extension_media_downloader/ig_select.py \
+  --url https://www.instagram.com/<user>/ --cdp-port 9225
+```
+
+1. **Manual Add (in TUI)**: Paste newline-separated post/reel URLs (e.g. `https://www.instagram.com/<user>/p/<code>/` or `https://www.instagram.com/<user>/reel/<code>/`) into the **Manual Add** box and click **Add Pasted URLs to JSON List** — URLs are automatically normalized, deduplicated, and merged into `chrome_extension_media_downloader/lists/<user>.json` (git-ignored).
+2. **Select in Chrome**: Click **Open Chrome & Select** and click **`+`** in the top-left corner of any post/reel tile (it turns into a green **`✓ #N`** with a green outline and immediately saves to the JSON list; clicking **`✓`** removes it; clicking the tile itself still opens the post normally, and the bottom-left HUD offers **`+ Add Current Post`** while previewing).
+3. **Download in the same Chrome window**: Click **`Start Download`** in Chrome's floating bar, press `d` in the TUI, or click **Download List Now** on the Setup screen. Pending URLs are downloaded in batches of 5 (5–30s random delay between posts, 5–10m random delay between batches). Completed items stay recorded inside `lists/<user>.json` (showing **`✓ Done`** in Chrome), so adding new URLs later skips already-downloaded posts automatically unless you check **Start fresh** (`--fresh`).

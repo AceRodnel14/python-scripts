@@ -451,6 +451,8 @@ class IgAutoApp(App[int]):
         self.env_values = load_dotenv_dict(env_file)
         self.initial_url = (
             initial_url.strip()
+            or os.environ.get("IG_URL", "").strip()
+            or self.env_values.get("IG_URL", "").strip()
             or os.environ.get("URL", "").strip()
             or self.env_values.get("URL", "").strip()
         )
@@ -475,18 +477,29 @@ class IgAutoApp(App[int]):
 
     def compose(self) -> ComposeResult:
         webhook_set = bool(
-            os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+            os.environ.get("IG_DISCORD_WEBHOOK_URL", "").strip()
+            or self.env_values.get("IG_DISCORD_WEBHOOK_URL", "").strip()
+            or os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
             or self.env_values.get("DISCORD_WEBHOOK_URL", "").strip()
         )
         profile_val = (
-            os.environ.get("CHROME_PROFILE_DIR", "").strip()
+            os.environ.get("IG_CHROME_PROFILE_DIR", "").strip()
+            or self.env_values.get("IG_CHROME_PROFILE_DIR", "").strip()
+            or os.environ.get("CHROME_PROFILE_DIR", "").strip()
             or self.env_values.get("CHROME_PROFILE_DIR", "").strip()
             or str(DEFAULT_PROFILE_DIR)
+        )
+        cdp_port_val = (
+            os.environ.get("IG_CDP_PORT", "").strip()
+            or self.env_values.get("IG_CDP_PORT", "").strip()
+            or os.environ.get("CDP_PORT", "").strip()
+            or self.env_values.get("CDP_PORT", "").strip()
+            or "9222"
         )
         env_summary = (
             f".env: {self.env_file.name} ({'loaded' if self.env_file.is_file() else 'not found'})  |  "
             f"Discord webhook: {'configured' if webhook_set else 'disabled'}  |  "
-            f"Chrome profile: {profile_val}"
+            f"Chrome profile: {profile_val}  |  CDP port: {cdp_port_val}"
         )
 
         yield Header()
