@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["textual>=1,<2"]
 # ///
-"""Launch the X photo downloader with a live log and summary."""
+"""Launch the X media downloader with a live log and summary."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from textual.widgets import (
     Input,
     Label,
     RichLog,
+    Select,
     Static,
 )
 
@@ -41,7 +42,7 @@ else:
 
 
 class TwitterAutoApp(App[int]):
-    TITLE = "X Photo Downloader"
+    TITLE = "X Media Downloader"
     BINDINGS: ClassVar[list[BindingType]] = [
         ("p", "pause_run", "Pause"),
         ("s", "stop_run", "Stop"),
@@ -55,6 +56,8 @@ class TwitterAutoApp(App[int]):
     #setup-view Label { margin-top: 1; }
     #checkpoint-controls { height: auto; align: left middle; }
     #checkpoint-info { width: 1fr; height: auto; padding-left: 1; }
+    #run-limits, #scan-options { height: auto; }
+    .setup-option { height: auto; width: 1fr; margin-right: 1; }
     .pacing-range { height: auto; }
     .pacing-range Input { width: 1fr; }
     #setup-controls, #run-controls { height: auto; margin: 1 0; }
@@ -78,6 +81,8 @@ class TwitterAutoApp(App[int]):
         initial_url: str = "",
         max_posts: int | None = None,
         limit: int | None = None,
+        scan_source: str = "posts",
+        media_type: str = "both",
         pacing: twitter_posts_auto.DownloadPacing = twitter_posts_auto.DEFAULT_PACING,
     ) -> None:
         super().__init__()
@@ -85,6 +90,8 @@ class TwitterAutoApp(App[int]):
         self.initial_url = initial_url or self.settings.get("X_URL", "")
         self.initial_max_posts = str(max_posts) if max_posts is not None else ""
         self.initial_limit = str(limit) if limit is not None else ""
+        self.initial_scan_source = scan_source
+        self.initial_media_type = media_type
         self.initial_pacing = pacing
         self.log_file = output_dir / "twitter_posts_auto.log"
         self.summary_file = output_dir / "twitter_posts_auto_summary.txt"
@@ -113,33 +120,57 @@ class TwitterAutoApp(App[int]):
                 id="env-info",
                 markup=False,
             )
-            yield Label("X profile, post, or photo URL")
+            yield Label("X profile, post, photo, or video URL")
             yield Input(
                 self.initial_url, placeholder="https://x.com/HANDLE", id="url-input"
             )
             with Horizontal(id="checkpoint-controls", classes="hidden"):
                 yield Checkbox("Start fresh", id="fresh-cb")
                 yield Static("", id="checkpoint-info", markup=False)
-            yield Label("Post limit")
-            yield Input(
-                self.initial_max_posts,
-                placeholder="All available posts",
-                type="integer",
-                id="post-limit",
-            )
-            yield Label("Photo limit")
-            yield Input(
-                self.initial_limit,
-                placeholder="All photos in selected posts",
-                type="integer",
-                id="photo-limit",
-            )
+            with Horizontal(id="run-limits"):
+                with Vertical(classes="setup-option"):
+                    yield Label("Post limit")
+                    yield Input(
+                        self.initial_max_posts,
+                        placeholder="All available posts",
+                        type="integer",
+                        id="post-limit",
+                    )
+                with Vertical(classes="setup-option"):
+                    yield Label("Media file limit")
+                    yield Input(
+                        self.initial_limit,
+                        placeholder="All files in selected posts",
+                        type="integer",
+                        id="photo-limit",
+                    )
+            with Horizontal(id="scan-options"):
+                with Vertical(classes="setup-option"):
+                    yield Label("Scan source")
+                    yield Select(
+                        [("Posts", "posts"), ("Media (Photos, then Videos)", "media")],
+                        value=self.initial_scan_source,
+                        allow_blank=False,
+                        id="scan-source",
+                    )
+                with Vertical(classes="setup-option"):
+                    yield Label("Download")
+                    yield Select(
+                        [
+                            ("Photos and videos", "both"),
+                            ("Photos only", "photos"),
+                            ("Videos only", "videos"),
+                        ],
+                        value=self.initial_media_type,
+                        allow_blank=False,
+                        id="media-type",
+                    )
             with Collapsible(title="Download pacing", collapsed=True, id="pacing"):
                 yield Label("Posts per batch")
                 yield Input(
                     str(self.initial_pacing.batch_size), type="integer", id="batch-size"
                 )
-                yield Label("Photo delay in seconds (min / max)")
+                yield Label("Download delay in seconds (min / max)")
                 with Horizontal(classes="pacing-range"):
                     yield Input(
                         str(self.initial_pacing.item_delay_min),
@@ -166,7 +197,7 @@ class TwitterAutoApp(App[int]):
             yield Checkbox(
                 "Use one Chrome tab for profile runs", value=True, id="single-tab"
             )
-            yield Checkbox("Include reposts with photos", id="include-reposts")
+            yield Checkbox("Include reposts with media", id="include-reposts")
             yield Checkbox("Show live log alongside summary", value=True, id="show-log")
             yield Static("", id="validation", markup=False)
             with Horizontal(id="setup-controls"):
@@ -175,7 +206,7 @@ class TwitterAutoApp(App[int]):
         with Vertical(id="run-view", classes="hidden"):
             yield Static("", id="run-status", markup=False)
             with Horizontal(id="run-controls"):
-                yield Button("Pause after photo (p)", id="pause", variant="warning")
+                yield Button("Pause after download (p)", id="pause", variant="warning")
                 yield Button("Stop (s)", id="stop", variant="error")
                 yield Button("New Run (r)", id="new-run", variant="primary")
                 yield Button("Quit (q)", id="run-quit")
@@ -203,12 +234,12 @@ class TwitterAutoApp(App[int]):
     def _read_setup(self) -> tuple[str, list[str]]:
         raw_url = self.query_one("#url-input", Input).value.strip()
         if not raw_url:
-            raise ValueError("Enter an X profile, post, or photo URL.")
+            raise ValueError("Enter an X profile, post, photo, or video URL.")
         url = twitter_posts_auto.normalize_target(raw_url)
         flags = []
         for input_id, flag, name in (
             ("post-limit", "--max-posts", "Post limit"),
-            ("photo-limit", "--limit", "Photo limit"),
+            ("photo-limit", "--limit", "Media file limit"),
         ):
             value = self.query_one(f"#{input_id}", Input).value.strip()
             if value:
@@ -217,8 +248,16 @@ class TwitterAutoApp(App[int]):
                 flags.extend((flag, value))
         if self.query_one("#single-tab", Checkbox).value:
             flags.append("--single-tab")
+        else:
+            flags.append("--separate-tab")
+        media_type = self.query_one("#media-type", Select).value
+        if media_type in ("photos", "videos"):
+            flags.extend(("--media-type", str(media_type)))
         if twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path):
-            if self.query_one("#include-reposts", Checkbox).value:
+            source = self.query_one("#scan-source", Select).value
+            if source == "media":
+                flags.extend(("--scan-source", "media"))
+            elif self.query_one("#include-reposts", Checkbox).value:
                 flags.append("--include-reposts")
             if self.query_one("#fresh-cb", Checkbox).value:
                 flags.append("--fresh")
@@ -248,7 +287,11 @@ class TwitterAutoApp(App[int]):
             message = ""
             profile = twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path)
         self.query_one("#validation", Static).update(message)
-        self.query_one("#include-reposts", Checkbox).disabled = profile is None
+        source = self.query_one("#scan-source", Select)
+        source.disabled = profile is None
+        self.query_one("#include-reposts", Checkbox).disabled = (
+            profile is None or source.value == "media"
+        )
         can_start = self._refresh_checkpoint_controls(profile[1] if profile else None)
         self.query_one("#start", Button).disabled = bool(message) or not can_start
 
@@ -263,7 +306,7 @@ class TwitterAutoApp(App[int]):
         info = self.query_one("#checkpoint-info", Static)
         path = twitter_posts_auto.checkpoint_path(handle)
         try:
-            posts = twitter_posts_auto.read_checkpoint(path)
+            checkpoint = twitter_posts_auto.read_checkpoint(path)
         except (OSError, RuntimeError):
             info.update(
                 "Saved progress could not be read. Select Start fresh to back it up and start over."
@@ -271,19 +314,27 @@ class TwitterAutoApp(App[int]):
             start.label = "Start fresh" if fresh else "Resume"
             return fresh
 
-        if posts is None:
+        if checkpoint is None:
             info.update("No saved progress yet.")
         elif fresh:
             info.update(
                 "The previous checkpoint will be backed up when you start over."
             )
         else:
-            completed = sum(indexes is None for indexes in posts.values())
-            info.update(
-                f"Saved progress · {completed} completed · {len(posts) - completed} partial"
+            completed = sum(indexes is None for indexes in checkpoint.media.values())
+            pending = (
+                len(
+                    checkpoint.media.keys()
+                    | checkpoint.posts.keys()
+                    | checkpoint.completed_kinds.keys()
+                )
+                - completed
             )
+            info.update(f"Saved progress · {completed} completed · {pending} to check")
         start.label = (
-            "Start fresh" if fresh else ("Resume" if posts is not None else "Start")
+            "Start fresh"
+            if fresh
+            else ("Resume" if checkpoint is not None else "Start")
         )
         return True
 
@@ -294,6 +345,10 @@ class TwitterAutoApp(App[int]):
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         if event.checkbox.id == "fresh-cb":
+            self._validate_setup()
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "scan-source":
             self._validate_setup()
 
     def _command(self, url: str, flags: list[str]) -> list[str]:
@@ -420,7 +475,7 @@ class TwitterAutoApp(App[int]):
             return
         pause.disabled = True
         self.query_one("#run-status", Static).update(
-            "Pause requested · finishing the current photo"
+            "Pause requested · finishing the current download"
         )
 
     async def _stop_process(self) -> None:
@@ -499,7 +554,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="", help="initial X URL")
     parser.add_argument("--max-posts", type=int, help="initial post limit")
-    parser.add_argument("--limit", type=int, help="initial photo limit")
+    parser.add_argument("--limit", type=int, help="initial media file limit")
+    twitter_posts_auto.add_media_arguments(parser)
     twitter_posts_auto.add_pacing_arguments(parser)
     parser.add_argument(
         "--login", action="store_true", help="check X sign-in in Chrome and exit"
@@ -517,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
             initial_url=args.url,
             max_posts=args.max_posts,
             limit=args.limit,
+            scan_source=args.scan_source,
+            media_type=args.media_type,
             pacing=pacing,
         )
         return int(app.run() or 0)

@@ -196,7 +196,7 @@ uv run chrome_extension_media_downloader/ig_select.py \
 
 ---
 
-## Download X photos with `twitter_auto.py`
+## Download X photos and videos with `twitter_auto.py`
 
 Run from the repository root in WSL or Linux with a desktop display:
 
@@ -207,36 +207,43 @@ uv run chrome_extension_media_downloader/twitter_auto.py
 uv run chrome_extension_media_downloader/twitter_auto.py --url https://x.com/NASA --max-posts 3
 ```
 
-The interactive launcher reads the same `.env` as `twitter_posts_auto.py`. Enter a target URL and optional limits, then select **Start**. The live log appears on the left and the live summary on the right. Both follow new output at the bottom and hold their scroll position while you read earlier lines. Turn off **Show live log alongside summary** for a full-width summary. On a profile run, press **p** to pause after the current photo, then press **r** to set up another run and start again with the same URL. The launcher uses one Chrome tab by default.
+The interactive launcher reads the same `.env` as `twitter_posts_auto.py`. Enter a target URL and optional limits, choose **Scan source** and **Download**, then select **Start**. The timestamped live log appears on the left and the live summary on the right, including the first and last posts saved in that run. Both follow new output at the bottom and hold their scroll position while you read earlier lines. Turn off **Show live log alongside summary** for a full-width summary. On a profile run, press **p** to pause after the current download, then press **r** to set up another run and start again with the same URL.
 
 The same downloader is available directly from the command line:
 
 ```bash
-# Try up to 20 unfinished posts from a profile's Photos tab
+# Try up to 20 unfinished posts from a profile's Posts tab
 uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/NASA --max-posts 20
 
-# Try three unfinished posts in one tab using the existing Chrome debugging port
-uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/NASA --single-tab --max-posts 3 --cdp-port 9223
+# Stream the Photos grid, then switch to the Videos view in the same tab
+uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/NASA --scan-source media
 
-# Save the photos in a specific post
+# Open the Videos view and save only videos
+uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/NASA --scan-source media --media-type videos
+
+# Save the attachments in a specific post
 uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/HANDLE/status/POST_ID
 ```
 
-A profile URL opens its Photos grid and scans posts by that account. Omit `--max-posts` to process every photo post the grid makes available. `--max-posts` counts attempted posts, including failures. Use `--limit` to cap individual photos instead. A `/status/POST_ID/photo/N` URL selects a single photo. The extension controls filenames and the location, usually `~/Downloads/x.com/`.
+**Posts** is the default scan source. It starts downloading from each loaded post as the timeline scrolls. **Media** saves photos from the Photos grid, then opens the Videos view with a full navigation. Choose **Photos only** or **Videos only** to limit which files are saved. In Media mode, each of these choices opens just the matching view.
 
-The scan ends after four scroll attempts that each go 10 seconds without a change in scroll position or tile links. It continues sooner when the grid moves or new tiles appear.
+The worker uses the standard Media Downloader extension. It clicks the post or grid button for batches and uses viewer buttons when a type filter or file limit requires a subset. If the extension reports a partial batch, the worker retries available attachments individually. A retry can save a second copy because the toast reports how many files saved. If the timeline or grid button cannot resolve a post, the worker opens the post and returns to the scan afterward.
 
-Downloads default to batches of five attempted posts. Inside a batch, the worker waits a random 5–30 seconds between photos, including photos in the same post. Before the next batch, it waits a random 5–10 minutes in place of the short delay. Completed posts skipped from a checkpoint do not count toward the batch. Delays appear in the live log and summary, and you can pause while waiting. The worker finishes as soon as it reaches the run's limit or runs out of work.
+Omit `--max-posts` to process the media posts X makes available. The post cap counts distinct attempted posts, including failures, and can stop a Media run during the Photos pass. The optional `--limit` caps saved files across photos and videos. A `/status/POST_ID/photo/N` or `/status/POST_ID/video/N` URL selects one attachment. The extension controls filenames and the save location, usually `~/Downloads/x.com/`.
+
+The scan ends after four scroll attempts that each go 10 seconds without a change in scroll position or visible posts. It continues sooner when new posts appear.
+
+Downloads default to batches of five attempted posts. Inside a batch, the worker waits a random 5–30 seconds between download actions, including individual retries. Before the next batch, it waits a random 5–10 minutes in place of the short delay. Completed posts skipped from a checkpoint do not count toward the batch. Delays appear in the live log and summary, and you can pause while waiting. The worker finishes as soon as it reaches the run's limit or runs out of work.
 
 Open **Download pacing** in the launcher to change these values. Both entry points also accept `--batch-size`, `--item-delay-min` and `--item-delay-max` in seconds, and `--delay-min` and `--delay-max` in minutes. Set both ends of a range to the same value for a fixed wait, or set both to `0` to disable that wait.
 
-For a profile run, check **Include reposts with photos** in the launcher to include official reposts. The box starts unchecked. With it enabled, the downloader checks the profile's Posts tab for reposted photos, then uses the Photos grid for additional posts. Either source can reach the run's limits. When a repost is selected, the original post's photos are saved and its post ID is recorded in the profile's checkpoint. Use `--include-reposts` when running the worker directly.
+For a profile run, check **Include reposts with media** to include official reposts shown on the Posts tab. The box starts unchecked. When a repost is selected, the original post's attachments are saved and its post ID is recorded in the profile's checkpoint. Use `--include-reposts` when running the worker directly.
 
-Profile runs save progress in `.state/x_photos_<handle>.json` beside the script. Press **Ctrl+C** to pause after the current photo finishes. On rerun, the script scans from the top for new posts, skips completed posts, and retries unfinished photos. Progress remains after a full run so the same command can catch future posts. Use `--state-dir` to keep an independent record. Direct post and photo commands save on each invocation.
+Profile runs share progress in `.state/x_photos_<handle>.json` beside the script across scan sources and media types. Press **Ctrl+C** to pause after the current download finishes. On rerun, the script scans from the top for new posts, skips confirmed files, and retries unfinished attachments. A finished Photos pass leaves videos eligible, including with older photo-only checkpoints. Progress remains after a full run so the same command can catch future posts. Use `--state-dir` to keep an independent record. Direct post and attachment commands save on each invocation.
 
-The launcher shows saved progress below the profile URL and labels the main button **Resume**. To start over, check **Start fresh** and then click **Start fresh**. The worker backs up the old checkpoint as `.state/x_photos_<handle>.before-fresh-*.json` and writes new progress to the active checkpoint. A fresh run can save new copies of previously downloaded photos. The worker CLI accepts `--fresh` for the same behavior.
+The launcher shows saved progress below the profile URL and labels the main button **Resume**. To start over, check **Start fresh** and then click **Start fresh**. The worker backs up the old checkpoint as `.state/x_photos_<handle>.before-fresh-*.json` and writes new progress to the active checkpoint. A fresh run can save new copies of previously downloaded media. The worker CLI accepts `--fresh` for the same behavior.
 
-Chrome opens visibly with a dedicated profile at `~/.mediadownloader-x-chrome-profile` and listens on `127.0.0.1:9223`. The script loads the unpacked extension from `~/chrome-extensions/media-downloader`. By default a profile run keeps a tab for the grid and a tab for posts. With `--single-tab` it scans first, then downloads in that same tab. It reuses a matching Photos grid already open in Chrome or creates one temporary tab. Chrome stays open so the profile can retain your X session. If X asks you to sign in, complete it in the Chrome window. Use `--setup-only` to leave a sign-in tab open before downloading.
+Chrome opens visibly with a dedicated profile at `~/.mediadownloader-x-chrome-profile` and listens on `127.0.0.1:9223`. The script loads the unpacked extension from `~/chrome-extensions/media-downloader`. A profile run uses one Chrome tab by default. It reuses a matching Posts tab already open in Chrome or creates one temporary tab. Turn off **Use one Chrome tab for profile runs** or pass `--separate-tab` to use a second tab for post downloads. Chrome stays open so the profile can retain your X session. If X asks you to sign in, complete it in the Chrome window. Use `--setup-only` to leave a sign-in tab open before downloading.
 
 `twitter_posts_auto.py` reads the `.env` file beside the script. Set `X_URL` to omit `--url` and `X_CDP_PORT` to set the debugging port. The profile comes from `X_CHROME_PROFILE_DIR`, then `CHROME_PROFILE_DIR`, then the dedicated X profile path above. When attaching to a browser that is already open, the debugging port selects its profile. Set `EXTENSION_DIR` to use a different unpacked extension folder.
 
