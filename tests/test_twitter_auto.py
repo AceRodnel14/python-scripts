@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -7,9 +8,81 @@ from unittest.mock import MagicMock
 
 import pytest
 from textual.containers import VerticalScroll
-from textual.widgets import Button, Checkbox, Collapsible, Input, RichLog
+from textual.widgets import Button, Checkbox, Collapsible, Input, RichLog, Static
 
 from chrome_extension_media_downloader import twitter_auto, twitter_posts_auto
+
+
+def test_x_launcher_shows_resume_and_start_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(twitter_auto.ig_auto, "load_dotenv_dict", lambda _path: {})
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader, "DEFAULT_STATE_DIR", tmp_path
+    )
+    path = twitter_posts_auto.checkpoint_path("NASA")
+    path.write_text(
+        json.dumps({"posts": {"100": None, "101": ["1"]}}), encoding="utf-8"
+    )
+    app = twitter_auto.TwitterAutoApp(tmp_path, initial_url="https://x.com/NASA")
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 40)) as pilot:
+            start = app.query_one("#start", Button)
+            fresh = app.query_one("#fresh-cb", Checkbox)
+            info = app.query_one("#checkpoint-info", Static)
+            url = app.query_one("#url-input", Input)
+            assert not fresh.value
+            assert str(start.label) == "Resume"
+            assert "1 completed · 1 partial" in str(info.render())
+            assert "--fresh" not in app._read_setup()[1]
+
+            await pilot.click("#fresh-cb")
+            assert fresh.value
+            assert str(start.label) == "Start fresh"
+            assert "--fresh" in app._read_setup()[1]
+            assert "backed up" in str(info.render())
+
+            app.action_new_run()
+            assert not fresh.value
+            assert str(start.label) == "Resume"
+
+            url.value = "https://x.com/another"
+            await pilot.pause()
+            assert str(start.label) == "Start"
+            assert not app.query_one("#checkpoint-controls").has_class("hidden")
+
+            url.value = "https://x.com/NASA/status/100"
+            await pilot.pause()
+            assert app.query_one("#checkpoint-controls").has_class("hidden")
+            assert "--fresh" not in app._read_setup()[1]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "old_progress", ['{"posts": {"100": null, "101": ["1"]}}', "malformed"]
+)
+def test_x_start_fresh_archives_previous_checkpoint(
+    old_progress: str, tmp_path: Path
+) -> None:
+    path = twitter_posts_auto.checkpoint_path("NASA", tmp_path)
+    path.write_text(old_progress, encoding="utf-8")
+
+    with twitter_posts_auto.profile_checkpoint(
+        tmp_path, "NASA", fresh=True
+    ) as checkpoint:
+        assert checkpoint.posts == {}
+        assert twitter_posts_auto.read_checkpoint(path) == {}
+        assert [
+            backup.read_text(encoding="utf-8")
+            for backup in tmp_path.glob("x_photos_nasa.before-fresh-*.json")
+        ] == [old_progress]
+        checkpoint.posts["102"] = None
+        checkpoint.save()
+
+    with twitter_posts_auto.profile_checkpoint(tmp_path, "nasa") as checkpoint:
+        assert checkpoint.posts == {"102": None}
 
 
 def test_x_pacing_controls_validate_and_pass_overrides(

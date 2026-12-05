@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import time
 from collections.abc import Callable, Iterator
@@ -206,39 +207,59 @@ class Checkpoint:
         media_downloader.save_checkpoint(self.path, {"posts": self.posts})
 
 
+def checkpoint_path(handle: str, state_dir: Path | None = None) -> Path:
+    folder = state_dir if state_dir is not None else media_downloader.DEFAULT_STATE_DIR
+    return folder / f"x_photos_{handle.casefold()}.json"
+
+
+def read_checkpoint(path: Path) -> dict[str, list[str] | None] | None:
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError as err:
+        raise RuntimeError(f"Could not read checkpoint {path}.") from err
+    posts = stored.get("posts") if isinstance(stored, dict) else None
+    if not isinstance(posts, dict) or any(
+        not post_id.isascii()
+        or not post_id.isdigit()
+        or (
+            indexes is not None
+            and (
+                not isinstance(indexes, list)
+                or any(
+                    not isinstance(index, str) or not index.isdigit()
+                    for index in indexes
+                )
+            )
+        )
+        for post_id, indexes in posts.items()
+    ):
+        raise RuntimeError(f"Invalid checkpoint data in {path}.")
+    return posts
+
+
 @contextmanager
-def profile_checkpoint(state_dir: Path, handle: str) -> Iterator[Checkpoint]:
-    path = state_dir / f"x_photos_{handle.casefold()}.json"
+def profile_checkpoint(
+    state_dir: Path, handle: str, *, fresh: bool = False
+) -> Iterator[Checkpoint]:
+    path = checkpoint_path(handle, state_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as err:
             raise RuntimeError(f"A download is already running for @{handle}.") from err
-        try:
-            stored = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            stored = {"posts": {}}
-        except (ValueError, UnicodeError) as err:
-            raise RuntimeError(f"Could not read checkpoint {path}.") from err
-        posts = stored.get("posts") if isinstance(stored, dict) else None
-        if not isinstance(posts, dict) or any(
-            not post_id.isascii()
-            or not post_id.isdigit()
-            or (
-                indexes is not None
-                and (
-                    not isinstance(indexes, list)
-                    or any(
-                        not isinstance(index, str) or not index.isdigit()
-                        for index in indexes
-                    )
-                )
+        checkpoint = Checkpoint(path, {} if fresh else read_checkpoint(path) or {})
+        if fresh and path.exists():
+            backup = path.with_name(
+                f"{path.stem}.before-fresh-{time.time_ns()}{path.suffix}"
             )
-            for post_id, indexes in posts.items()
-        ):
-            raise RuntimeError(f"Invalid checkpoint data in {path}.")
-        yield Checkpoint(path, posts)
+            with path.open("rb") as existing, backup.open("xb") as archived:
+                shutil.copyfileobj(existing, archived)
+            print(f"Saved previous progress to {backup}", flush=True)
+            checkpoint.save()
+        yield checkpoint
 
 
 def normalize_target(url: str) -> str:
@@ -762,7 +783,7 @@ def run(
         assert profile is not None
         handle = profile[1]
         with (
-            profile_checkpoint(args.state_dir, handle) as checkpoint,
+            profile_checkpoint(args.state_dir, handle, fresh=args.fresh) as checkpoint,
             working_tab(context, reuse_url=target if args.single_tab else None) as grid,
         ):
             print(f"Profile progress: {checkpoint.path}", flush=True)
@@ -823,6 +844,11 @@ def main(argv: list[str] | None = None) -> int:
         help="directory for per-profile progress (default: .state next to this script)",
     )
     parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="back up and reset the saved checkpoint for this profile",
+    )
+    parser.add_argument(
         "--cdp-port",
         type=int,
         default=os.getenv("X_CDP_PORT") or DEFAULT_PORT,
@@ -880,6 +906,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--limit must be at least 1")
     if args.max_posts is not None and args.max_posts < 1:
         parser.error("--max-posts must be at least 1")
+    if args.fresh and (
+        args.setup_only or not PROFILE_PATH.fullmatch(urlsplit(args.url).path)
+    ):
+        parser.error("--fresh requires a profile download run")
     if not 1 <= args.cdp_port <= 65535:
         parser.error("--cdp-port must be between 1 and 65535")
     if args.timeout < 1 or args.login_timeout < 1:

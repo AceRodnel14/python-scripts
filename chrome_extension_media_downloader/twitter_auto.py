@@ -53,9 +53,12 @@ class TwitterAutoApp(App[int]):
     #setup-view { height: 1fr; padding: 1 2; }
     #env-info { color: $text-muted; margin-bottom: 1; }
     #setup-view Label { margin-top: 1; }
+    #checkpoint-controls { height: auto; align: left middle; }
+    #checkpoint-info { width: 1fr; height: auto; padding-left: 1; }
     .pacing-range { height: auto; }
     .pacing-range Input { width: 1fr; }
     #setup-controls, #run-controls { height: auto; margin: 1 0; }
+    #setup-controls { dock: bottom; }
     #setup-controls Button, #run-controls Button { margin-right: 1; }
     #validation { color: $error; height: auto; }
     #run-view { height: 1fr; padding: 0 1; }
@@ -114,6 +117,9 @@ class TwitterAutoApp(App[int]):
             yield Input(
                 self.initial_url, placeholder="https://x.com/HANDLE", id="url-input"
             )
+            with Horizontal(id="checkpoint-controls", classes="hidden"):
+                yield Checkbox("Start fresh", id="fresh-cb")
+                yield Static("", id="checkpoint-info", markup=False)
             yield Label("Post limit")
             yield Input(
                 self.initial_max_posts,
@@ -211,10 +217,11 @@ class TwitterAutoApp(App[int]):
                 flags.extend((flag, value))
         if self.query_one("#single-tab", Checkbox).value:
             flags.append("--single-tab")
-        if self.query_one(
-            "#include-reposts", Checkbox
-        ).value and twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path):
-            flags.append("--include-reposts")
+        if twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path):
+            if self.query_one("#include-reposts", Checkbox).value:
+                flags.append("--include-reposts")
+            if self.query_one("#fresh-cb", Checkbox).value:
+                flags.append("--fresh")
         pacing_values = {}
         for name in twitter_posts_auto.PACING_ARGUMENTS:
             option = name.replace("_", "-")
@@ -236,19 +243,58 @@ class TwitterAutoApp(App[int]):
             url, _ = self._read_setup()
         except ValueError as err:
             message = str(err)
-            is_profile = False
+            profile = None
         else:
             message = ""
-            is_profile = (
-                twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path)
-                is not None
-            )
+            profile = twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path)
         self.query_one("#validation", Static).update(message)
-        self.query_one("#start", Button).disabled = bool(message)
-        self.query_one("#include-reposts", Checkbox).disabled = not is_profile
+        self.query_one("#include-reposts", Checkbox).disabled = profile is None
+        can_start = self._refresh_checkpoint_controls(profile[1] if profile else None)
+        self.query_one("#start", Button).disabled = bool(message) or not can_start
+
+    def _refresh_checkpoint_controls(self, handle: str | None) -> bool:
+        self.query_one("#checkpoint-controls").set_class(handle is None, "hidden")
+        start = self.query_one("#start", Button)
+        if handle is None:
+            start.label = "Start"
+            return True
+
+        fresh = self.query_one("#fresh-cb", Checkbox).value
+        info = self.query_one("#checkpoint-info", Static)
+        path = twitter_posts_auto.checkpoint_path(handle)
+        try:
+            posts = twitter_posts_auto.read_checkpoint(path)
+        except (OSError, RuntimeError):
+            info.update(
+                "Saved progress could not be read. Select Start fresh to back it up and start over."
+            )
+            start.label = "Start fresh" if fresh else "Resume"
+            return fresh
+
+        if posts is None:
+            info.update("No saved progress yet.")
+        elif fresh:
+            info.update(
+                "The previous checkpoint will be backed up when you start over."
+            )
+        else:
+            completed = sum(indexes is None for indexes in posts.values())
+            info.update(
+                f"Saved progress · {completed} completed · {len(posts) - completed} partial"
+            )
+        start.label = (
+            "Start fresh" if fresh else ("Resume" if posts is not None else "Start")
+        )
+        return True
 
     def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "url-input":
+            self.query_one("#fresh-cb", Checkbox).value = False
         self._validate_setup()
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        if event.checkbox.id == "fresh-cb":
+            self._validate_setup()
 
     def _command(self, url: str, flags: list[str]) -> list[str]:
         return [
@@ -405,6 +451,8 @@ class TwitterAutoApp(App[int]):
         if self.proc is None:
             self.query_one("#run-view").add_class("hidden")
             self.query_one("#setup-view").remove_class("hidden")
+            self.query_one("#fresh-cb", Checkbox).value = False
+            self._validate_setup()
             self.query_one("#url-input", Input).focus()
 
     async def action_quit_app(self) -> None:
