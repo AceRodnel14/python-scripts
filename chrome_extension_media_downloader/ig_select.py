@@ -58,6 +58,12 @@ from textual.widgets import (
     TextArea,
 )
 
+if __package__:
+    from .extension_settings import add_reload_argument
+else:
+    from extension_settings import add_reload_argument
+
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 WORKER_SCRIPT = SCRIPT_DIR / "ig_select_auto.py"
 LOG_FILE = SCRIPT_DIR / "ig_select_auto.log"
@@ -412,6 +418,7 @@ def build_worker_command(
     verbose: bool,
     dry_run: bool,
     fresh: bool = False,
+    reload_extension: bool = False,
     control_file: Path = DEFAULT_CONTROL_FILE,
 ) -> list[str]:
     """Build the `uv run` command for ig_select_auto.py."""
@@ -434,6 +441,8 @@ def build_worker_command(
     ]
     if url.strip():
         cmd.extend(["--url", url.strip()])
+    if reload_extension:
+        cmd.append("--reload-chrome-extension")
     if verbose:
         cmd.append("--verbose")
     if dry_run:
@@ -587,6 +596,7 @@ class IgSelectApp(App[int]):
         self,
         *,
         initial_url: str = "",
+        reload_extension: bool = False,
         initial_list_file: Path | None = None,
         initial_port: int | None = None,
         env_file: Path = DEFAULT_ENV_FILE,
@@ -594,6 +604,7 @@ class IgSelectApp(App[int]):
         control_file: Path = DEFAULT_CONTROL_FILE,
     ) -> None:
         super().__init__()
+        self.reload_extension = reload_extension
         self.env_file = env_file
         self.lists_dir = lists_dir
         self.control_file = control_file
@@ -1066,6 +1077,7 @@ class IgSelectApp(App[int]):
             verbose=verbose,
             dry_run=dry_run,
             fresh=fresh,
+            reload_extension=self.reload_extension,
             control_file=self.control_file,
         )
         self._pre_run_log_mtime = (
@@ -1395,6 +1407,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ENV_FILE,
         help=f"Path to .env file (default: {DEFAULT_ENV_FILE}).",
     )
+    add_reload_argument(parser)
     return parser
 
 
@@ -1402,6 +1415,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     app = IgSelectApp(
+        reload_extension=args.reload_chrome_extension,
         initial_url=args.url,
         initial_list_file=args.list_file,
         initial_port=args.cdp_port,

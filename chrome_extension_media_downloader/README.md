@@ -21,7 +21,18 @@ uv run chrome_extension_media_downloader/ig_auto.py --launch-browser
 uv run chrome_extension_media_downloader/twitter_auto.py --launch-browser
 ```
 
-The launcher opens Chrome settings in the site's configured profile, reusing its running browser if available. You can change settings, manage extensions, or sign in manually. Close the last window for that profile to return to the terminal.
+Both `--launch-browser` and `--login` load Media Downloader from `EXTENSION_DIR` when needed, reuse an enabled copy from the same folder, and check the ExifTool and YYMMDD settings. If ExifTool or the YYMMDD preference cannot be verified, the command stops before opening the settings or sign-in page. The launcher opens Chrome settings in the site's configured profile, reusing its running browser if available. You can change settings, manage extensions, or sign in manually. Close the last window for that profile to return to the terminal.
+
+### Reload after updating the extension folder
+
+`EXTENSION_DIR` points to the **media-downloader** folder containing `manifest.json`. Instagram and X install it from that folder if needed. Each run tests ExifTool, enables date writing and **Prefer description YYMMDD date** if needed, and continues once both settings are verified.
+
+Use `--reload-chrome-extension` to force Chrome to read the current files in that folder, including after editing the extension or updating its checkout. The extension keeps its saved preferences. For example:
+
+```bash
+uv run chrome_extension_media_downloader/ig_auto.py --launch-browser --reload-chrome-extension
+uv run chrome_extension_media_downloader/twitter_auto.py --login --reload-chrome-extension
+```
 
 ## Check your Chrome sign-in
 
@@ -57,8 +68,8 @@ All scripts drive a visible **Google Chrome** instance (`google-chrome`, via WSL
 1. Make sure `google-chrome` is installed and on `PATH`.
 2. First-time profile setup (skip if already done):
    - Launch Chrome with that profile (or run a script once—if Instagram redirects to login, log in manually in that window).
-   - In `chrome://extensions`, enable **Developer mode** and **Load unpacked** → `media-downloader/`.
-   - *(Optional)* Install the exiftool native helper so post dates are written into downloaded files.
+   - To keep Media Downloader installed even when opening Chrome directly, visit `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select the folder containing the extension's `manifest.json`. Do this once per profile and keep the folder at the same absolute path as `EXTENSION_DIR`. The scripted session load alone lasts until Chrome exits.
+   - Register the extension's native helper once for each Chrome profile. From the unpacked extension folder, run `./native/install.sh --profile-dir "/absolute/path/to/chrome-profile"` for the Instagram and X profile directories you use. Restart those browsers if they were open.
 
 > **Note:** If Chrome is already open with the same `--profile-dir` *without* `--remote-debugging-port=9222`, close it first so the script can launch it with CDP enabled.
 
@@ -78,7 +89,12 @@ IG_DISCORD_WEBHOOK_URL=
 IG_CHROME_PROFILE_DIR=~/.mediadownloader-chrome-profile
 IG_CDP_PORT=9225
 EXTENSION_DIR=
+EXIFTOOL_DIR=/absolute/path/to/folder-containing-exiftool
 ```
+
+Instagram and X download runs enable **Write the post date into downloaded photos and videos with exiftool** and **Prefer description YYMMDD date**. Set `EXIFTOOL_DIR` once for both sites, or leave it empty to use each profile's saved ExifTool folder. Before downloading, each worker runs the extension's **Test** action and checks the saved preferences. A failed check stops the run with the helper's error. Other settings keep their existing values or the extension defaults.
+
+When an Instagram caption or X post contains exactly one valid YYMMDD date, the extension uses it for filenames and media timestamps. Otherwise it uses the post time.
 
 CLI flags (`--url`, `--webhook-url`, `--profile-dir`, `--cdp-port`) always take precedence over `.env`. Legacy unprefixed keys (`URL`, `DISCORD_WEBHOOK_URL`, `CHROME_PROFILE_DIR`, `CDP_PORT`) are still supported as fallbacks.
 

@@ -57,9 +57,11 @@ from textual.widgets import (
 
 if __package__:
     from . import profile_scan
+    from .extension_settings import add_reload_argument
     from .login_check import launch_browser, launch_login_check
 else:
     import profile_scan
+    from extension_settings import add_reload_argument
     from login_check import launch_browser, launch_login_check
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -315,6 +317,7 @@ def build_child_command(
     verbose: bool,
     dry_run: bool,
     fresh: bool = False,
+    reload_extension: bool = False,
     scan_mode: str = "as-you-go",
 ) -> list[str]:
     """Build the `uv run` command for the selected ig_*_auto.py script."""
@@ -329,6 +332,8 @@ def build_child_command(
     ]
     if action.key in PAUSABLE_ACTIONS:
         cmd.extend(("--scan-mode", scan_mode))
+    if reload_extension:
+        cmd.append("--reload-chrome-extension")
     if verbose:
         cmd.append("--verbose")
     if dry_run:
@@ -452,11 +457,13 @@ class IgAutoApp(App[int]):
         self,
         *,
         initial_url: str = "",
+        reload_extension: bool = False,
         scan_mode: str = "as-you-go",
         env_file: Path = DEFAULT_ENV_FILE,
         state_dir: Path = DEFAULT_STATE_DIR,
     ) -> None:
         super().__init__()
+        self.reload_extension = reload_extension
         self.env_file = env_file
         self.state_dir = state_dir
         self.scan_mode = scan_mode
@@ -778,6 +785,7 @@ class IgAutoApp(App[int]):
             verbose=verbose,
             dry_run=dry_run,
             fresh=fresh,
+            reload_extension=self.reload_extension,
             scan_mode=str(self.query_one("#scan-mode", Select).value),
         )
         mode_label = "verbose" if verbose else "silent"
@@ -1033,6 +1041,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="check Instagram sign-in in Chrome and exit",
     )
     profile_scan.add_scan_mode(parser)
+    add_reload_argument(parser)
     return parser
 
 
@@ -1040,11 +1049,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.launch_browser:
-        return launch_browser("ig", args.env_file)
+        return launch_browser(
+            "ig", args.env_file, reload_extension=args.reload_chrome_extension
+        )
     if args.login:
-        return launch_login_check("ig", args.env_file)
+        return launch_login_check(
+            "ig", args.env_file, reload_extension=args.reload_chrome_extension
+        )
     app = IgAutoApp(
-        initial_url=args.url, env_file=args.env_file, scan_mode=args.scan_mode
+        reload_extension=args.reload_chrome_extension,
+        initial_url=args.url,
+        env_file=args.env_file,
+        scan_mode=args.scan_mode,
     )
     result = app.run()
     return int(result) if isinstance(result, int) else 0

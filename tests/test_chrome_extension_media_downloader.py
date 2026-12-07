@@ -6,12 +6,14 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from textual.containers import VerticalScroll
 from textual.widgets import Button, Input, RichLog
 
 from chrome_extension_media_downloader import (
+    extension_settings,
     ig_auto,
     ig_highlights_auto,
     ig_posts_auto,
@@ -112,6 +114,63 @@ def test_check_media_downloader_extension_entries(module: Any) -> None:
     )
     assert ok
     assert "md1" in msg
+
+
+def test_configure_extension_dates_preserves_other_preferences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = MagicMock()
+    monkeypatch.setenv("EXIFTOOL_DIR", "/tools/exiftool")
+    original = {
+        "exiftoolDir": "/old",
+        "exiftoolEnabled": False,
+        "preferDescriptionDate": False,
+        "filenamePattern": "custom",
+    }
+    dates = {
+        "exiftoolDir": "/tools/exiftool",
+        "exiftoolEnabled": True,
+        "preferDescriptionDate": True,
+    }
+    ready = original | dates
+    helper = {"ok": True, "version": "13.59"}
+    page.evaluate.side_effect = [original, helper, None, ready]
+
+    extension_settings.configure_dates(page, "extension-id")
+
+    calls = page.evaluate.call_args_list
+    assert calls[1].args[1] == dates["exiftoolDir"]
+    assert calls[2].args[1] == dates
+    assert calls[3] == calls[0]
+
+    monkeypatch.delenv("EXIFTOOL_DIR")
+    page.reset_mock()
+    page.evaluate.side_effect = [ready, helper]
+    extension_settings.configure_dates(page, "extension-id")
+    assert page.evaluate.call_count == 2
+    assert page.evaluate.call_args.args[1] == dates["exiftoolDir"]
+
+
+@pytest.mark.parametrize(
+    ("directory", "expected"),
+    [
+        ("", "EXIFTOOL_DIR"),
+        ("relative/path", "absolute"),
+        ("/tools/missing", "helper not installed"),
+    ],
+)
+def test_configure_extension_dates_rejects_unusable_setup(
+    directory: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EXIFTOOL_DIR", directory)
+    page = MagicMock()
+    page.evaluate.side_effect = [
+        {"exiftoolDir": "", "exiftoolEnabled": False, "preferDescriptionDate": False},
+        {"ok": False, "error": "helper not installed"},
+    ]
+    with pytest.raises(RuntimeError, match=expected):
+        extension_settings.configure_dates(page, "extension-id")
+    assert page.evaluate.call_count == (2 if directory.startswith("/") else 1)
 
 
 def test_story_fingerprint_changed() -> None:

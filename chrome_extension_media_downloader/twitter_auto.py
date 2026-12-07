@@ -34,10 +34,12 @@ from textual.widgets import (
 
 if __package__:
     from . import ig_auto, twitter_posts_auto
+    from .extension_settings import add_reload_argument
     from .login_check import launch_browser, launch_login_check
 else:
     import ig_auto
     import twitter_posts_auto
+    from extension_settings import add_reload_argument
     from login_check import launch_browser, launch_login_check
 
 
@@ -79,6 +81,7 @@ class TwitterAutoApp(App[int]):
         output_dir: Path,
         *,
         initial_url: str = "",
+        reload_extension: bool = False,
         max_posts: int | None = None,
         limit: int | None = None,
         scan_source: str = "posts",
@@ -87,6 +90,7 @@ class TwitterAutoApp(App[int]):
         pacing: twitter_posts_auto.DownloadPacing = twitter_posts_auto.DEFAULT_PACING,
     ) -> None:
         super().__init__()
+        self.reload_extension = reload_extension
         self.settings = ig_auto.load_dotenv_dict(ig_auto.DEFAULT_ENV_FILE) | os.environ
         self.initial_url = initial_url or self.settings.get("X_URL", "")
         self.initial_max_posts = str(max_posts) if max_posts is not None else ""
@@ -243,7 +247,7 @@ class TwitterAutoApp(App[int]):
         if not raw_url:
             raise ValueError("Enter an X profile, post, photo, or video URL.")
         url = twitter_posts_auto.normalize_target(raw_url)
-        flags = []
+        flags = ["--reload-chrome-extension"] if self.reload_extension else []
         for input_id, flag, name in (
             ("post-limit", "--max-posts", "Post limit"),
             ("photo-limit", "--limit", "Media file limit"),
@@ -560,6 +564,7 @@ class TwitterAutoApp(App[int]):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    add_reload_argument(parser)
     parser.add_argument("--url", default="", help="initial X URL")
     parser.add_argument("--max-posts", type=int, help="initial post limit")
     parser.add_argument("--limit", type=int, help="initial media file limit")
@@ -576,9 +581,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.launch_browser:
-        return launch_browser("x", ig_auto.DEFAULT_ENV_FILE)
+        return launch_browser(
+            "x", ig_auto.DEFAULT_ENV_FILE, reload_extension=args.reload_chrome_extension
+        )
     if args.login:
-        return launch_login_check("x", ig_auto.DEFAULT_ENV_FILE)
+        return launch_login_check(
+            "x", ig_auto.DEFAULT_ENV_FILE, reload_extension=args.reload_chrome_extension
+        )
     try:
         pacing = twitter_posts_auto.DownloadPacing.from_args(args)
     except ValueError as err:
@@ -587,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
         app = TwitterAutoApp(
             Path(output_dir),
             initial_url=args.url,
+            reload_extension=args.reload_chrome_extension,
             max_posts=args.max_posts,
             limit=args.limit,
             scan_source=args.scan_source,

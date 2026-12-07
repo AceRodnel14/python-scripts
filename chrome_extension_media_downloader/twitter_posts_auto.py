@@ -27,9 +27,19 @@ from urllib.parse import urlsplit
 if __package__:
     from . import ig_posts_auto as media_downloader
     from . import profile_scan
+    from .extension_settings import (
+        add_reload_argument,
+        extension_directory,
+        verify_media_downloader_extension,
+    )
 else:
     import ig_posts_auto as media_downloader
     import profile_scan
+    from extension_settings import (
+        add_reload_argument,
+        extension_directory,
+        verify_media_downloader_extension,
+    )
 
 if TYPE_CHECKING:
     from playwright.sync_api import Locator, Page
@@ -1147,8 +1157,6 @@ def run(
     target = args.url
     progress = progress if progress is not None else RunProgress(target)
     progress.update("Starting", "Connecting to visible Chrome.")
-    if not (args.extension_dir / "manifest.json").is_file():
-        raise RuntimeError(f"No unpacked extension manifest at {args.extension_dir}.")
 
     endpoint, _ = media_downloader.ensure_chrome(
         args.chrome_bin, args.profile_dir, "127.0.0.1", args.cdp_port
@@ -1157,25 +1165,14 @@ def run(
         browser = playwright.chromium.connect_over_cdp(
             endpoint, is_local=True, timeout=10000
         )
-        cdp = media_downloader.restore_default_download_behavior(browser)
-        extension_path = str(args.extension_dir.resolve())
-        extensions = cdp.send("Extensions.getExtensions")["extensions"]
-        loaded = next(
-            (
-                item
-                for item in extensions
-                if item.get("path") == extension_path and item.get("enabled")
-            ),
-            None,
-        )
-        if loaded is None:
-            loaded = cdp.send("Extensions.loadUnpacked", {"path": extension_path})
-        logging.info(
-            "Media Downloader loaded (%s) in visible Chrome at %s.",
-            loaded["id"],
-            endpoint,
-        )
+        media_downloader.restore_default_download_behavior(browser)
         context = browser.contexts[0]
+        ready, message = verify_media_downloader_extension(
+            context, args.extension_dir, reload_extension=args.reload_chrome_extension
+        )
+        if not ready:
+            raise RuntimeError(message)
+        logging.info(message)
         if args.setup_only:
             open_target(context.new_page(), target, args.timeout)
             progress.update("Ready", "Chrome is open. Sign in to X if prompted.")
@@ -1247,6 +1244,7 @@ def run(
 def main(argv: list[str] | None = None) -> int:
     media_downloader.load_dotenv(media_downloader.DEFAULT_ENV_FILE)
     parser = argparse.ArgumentParser(description=__doc__)
+    add_reload_argument(parser)
     parser.add_argument(
         "--url", default=os.getenv("X_URL"), help="X profile, post, or attachment URL"
     )
@@ -1302,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--extension-dir",
         type=Path,
-        default=os.getenv("EXTENSION_DIR") or DEFAULT_EXTENSION,
+        help="unpacked Media Downloader folder (overrides EXTENSION_DIR)",
     )
     parser.add_argument("--chrome-bin", default="google-chrome")
     parser.add_argument(
@@ -1347,7 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.timeout < 1 or args.login_timeout < 1:
         parser.error("timeouts must be at least 1 second")
     args.profile_dir = args.profile_dir.expanduser()
-    args.extension_dir = args.extension_dir.expanduser()
+    args.extension_dir = extension_directory(args.extension_dir, DEFAULT_EXTENSION)
     args.state_dir = args.state_dir.expanduser()
 
     from playwright.sync_api import Error as PlaywrightError

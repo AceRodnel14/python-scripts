@@ -52,14 +52,15 @@ def test_ig_discovery_and_retry(
         "close_launched_chrome",
         "install_toast_observer",
         "read_page_error",
-        "maybe_load_extension",
         "restore_default_download_behavior",
         "send_discord",
     ):
         monkeypatch.setattr(worker, name, lambda *args, **kwargs: None)
     monkeypatch.setattr(worker, "ensure_chrome", lambda *args: ("local", None))
     monkeypatch.setattr(
-        worker, "verify_media_downloader_extension", lambda *args: (True, "Ready")
+        worker,
+        "verify_media_downloader_extension",
+        lambda *args, **kwargs: (True, "Ready"),
     )
     monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
     route = "p" if kind == "posts" else "reel"
@@ -265,6 +266,8 @@ def test_x_profile_sequence_keeps_mode_inventories(mode, tmp_path, monkeypatch):
     monkeypatch.setattr(
         x.media_downloader, "restore_default_download_behavior", MagicMock()
     )
+    verify = MagicMock(return_value=(True, "Ready"))
+    monkeypatch.setattr(x, "verify_media_downloader_extension", verify)
     (tmp_path / "manifest.json").write_text("{}")
     profile = "https://x.com/demo"
     post = f"{profile}/status/123"
@@ -292,6 +295,7 @@ def test_x_profile_sequence_keeps_mode_inventories(mode, tmp_path, monkeypatch):
         url=profile,
         state_dir=tmp_path,
         extension_dir=tmp_path,
+        reload_chrome_extension=False,
         chrome_bin="chrome",
         profile_dir=tmp_path,
         cdp_port=1,
@@ -307,6 +311,7 @@ def test_x_profile_sequence_keeps_mode_inventories(mode, tmp_path, monkeypatch):
         webhook_url=None,
     )
     assert x.run(args, lambda: False) == 0
+    verify.assert_called_once_with(context, tmp_path, reload_extension=False)
     listing.close.assert_called_once()
     existing.close.assert_not_called()
     if mode == "full-first":
