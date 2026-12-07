@@ -57,10 +57,10 @@ from textual.widgets import (
 
 if __package__:
     from . import profile_scan
-    from .login_check import launch_login_check
+    from .login_check import launch_browser, launch_login_check
 else:
     import profile_scan
-    from login_check import launch_login_check
+    from login_check import launch_browser, launch_login_check
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ENV_FILE = SCRIPT_DIR / ".env"
@@ -1021,7 +1021,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ENV_FILE,
         help=f"Path to .env file (default: {DEFAULT_ENV_FILE}).",
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--launch-browser",
+        action="store_true",
+        help="open the configured Chrome profile and exit when its last window closes",
+    )
+    modes.add_argument(
         "--login",
         action="store_true",
         help="check Instagram sign-in in Chrome and exit",
@@ -1033,6 +1039,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.launch_browser:
+        return launch_browser("ig", args.env_file)
     if args.login:
         return launch_login_check("ig", args.env_file)
     app = IgAutoApp(

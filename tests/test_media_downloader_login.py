@@ -1,5 +1,8 @@
+from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock
+from urllib.error import URLError
 
 import pytest
 
@@ -20,6 +23,59 @@ def test_login_flags_select_the_site(
 
     assert twitter_auto.main(["--login"]) == 0
     launch.assert_called_once_with("x", ig_auto.DEFAULT_ENV_FILE)
+
+
+def test_launch_browser_flags_bypass_tuis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = MagicMock(return_value=1)
+    monkeypatch.setattr(ig_auto, "launch_browser", launch)
+    monkeypatch.setattr(twitter_auto, "launch_browser", launch)
+    env_file = tmp_path / ".env"
+
+    assert ig_auto.main(["--launch-browser", "--env-file", str(env_file)]) == 1
+    launch.assert_called_once_with("ig", env_file)
+    launch.reset_mock()
+    assert twitter_auto.main(["--launch-browser"]) == 1
+    launch.assert_called_once_with("x", ig_auto.DEFAULT_ENV_FILE)
+
+
+@pytest.mark.parametrize(
+    "last_response",
+    [b'[{"type":"service_worker"}]', URLError(ConnectionRefusedError())],
+)
+def test_launch_browser_waits_for_last_window(
+    last_response: bytes | URLError, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = tmp_path / "profile"
+    monkeypatch.setenv("X_CHROME_PROFILE_DIR", str(profile))
+    monkeypatch.setenv("X_CDP_PORT", "9345")
+    endpoint = "http://127.0.0.1:9345"
+    ensure = MagicMock(return_value=(endpoint, None))
+    monkeypatch.setattr(login_check.ig_posts_auto, "ensure_chrome", ensure)
+    request = MagicMock(
+        side_effect=[
+            nullcontext(),
+            BytesIO(b'[{"type":"page"},{"type":"page"}]'),
+            BytesIO(b'[{"type":"page"}]'),
+            BytesIO(last_response)
+            if isinstance(last_response, bytes)
+            else last_response,
+        ]
+    )
+    monkeypatch.setattr(login_check, "urlopen", request)
+    monkeypatch.setattr(login_check.time, "sleep", lambda _: None)
+
+    assert login_check.launch_browser("x", tmp_path / ".env") == 0
+    ensure.assert_called_once_with("google-chrome", profile, "127.0.0.1", 9345)
+    setup = request.call_args_list[0].args[0]
+    assert (setup.get_method(), setup.full_url) == (
+        "PUT",
+        f"{endpoint}/json/new?chrome://settings/",
+    )
+    assert [call.args[0] for call in request.call_args_list[1:]] == [
+        f"{endpoint}/json/list"
+    ] * 3
 
 
 @pytest.mark.parametrize(

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import subprocess
@@ -15,7 +16,9 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.error import URLError
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 if __package__:
     from . import ig_posts_auto, twitter_posts_auto
@@ -93,6 +96,44 @@ def chrome_settings(site: str, env_file: Path) -> tuple[Path, int]:
     if not 1 <= port <= 65535:
         raise ValueError("X_CDP_PORT must be between 1 and 65535.")
     return Path(profile or twitter_posts_auto.DEFAULT_PROFILE).expanduser(), port
+
+
+def launch_browser(site: str, env_file: Path) -> int:
+    """Open Chrome for manual setup and wait until the last window closes."""
+    try:
+        profile, port = chrome_settings(site, env_file.expanduser())
+        endpoint, _ = ig_posts_auto.ensure_chrome(
+            "google-chrome", profile, "127.0.0.1", port
+        )
+        request = Request(f"{endpoint}/json/new?chrome://settings/", method="PUT")
+        with urlopen(request, timeout=5):
+            pass
+        print(
+            f"Opened {SITES[site].name} Chrome settings. Close the last Chrome "
+            "window for this profile to exit.",
+            flush=True,
+        )
+        while True:
+            try:
+                with urlopen(f"{endpoint}/json/list", timeout=5) as response:
+                    targets = json.load(response)
+            except URLError as err:
+                if isinstance(
+                    err.reason, (ConnectionRefusedError, ConnectionResetError)
+                ):
+                    return 0
+                raise
+            except (ConnectionRefusedError, ConnectionResetError):
+                return 0
+            # Extensions can keep Chrome running after the last window closes.
+            if not any(target.get("type") == "page" for target in targets):
+                return 0
+            time.sleep(0.5)
+    except (OSError, RuntimeError, ValueError) as err:
+        logging.error("Could not run Chrome for manual setup: %s", err)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 def has_signed_in_controls(page: Page, site: LoginSite) -> bool:

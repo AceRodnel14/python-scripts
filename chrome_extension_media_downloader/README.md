@@ -12,6 +12,17 @@ Playwright automation scripts for Linux / WSL that drive the **Media Downloader*
 
 All Instagram scripts share the same `.env` file (`IG_URL`, `IG_DISCORD_WEBHOOK_URL`, `IG_CHROME_PROFILE_DIR`, `IG_CDP_PORT`, plus legacy unprefixed fallbacks), verify that the **Media Downloader** extension is installed and enabled in Chrome before navigating to Instagram (exiting immediately if missing or disabled), overwrite their own `.log` and `_summary.txt` files each run (updated atomically after every download), and send optional Discord webhook notifications on completion, warnings, media-count mismatches, download failures, stuck downloads, login redirects, or page/network errors.
 
+## Open Chrome for manual setup
+
+From the repository root, run the command for the profile you want to configure.
+
+```bash
+uv run chrome_extension_media_downloader/ig_auto.py --launch-browser
+uv run chrome_extension_media_downloader/twitter_auto.py --launch-browser
+```
+
+The launcher opens Chrome settings in the site's configured profile, reusing its running browser if available. You can change settings, manage extensions, or sign in manually. Close the last window for that profile to return to the terminal.
+
 ## Check your Chrome sign-in
 
 ```bash

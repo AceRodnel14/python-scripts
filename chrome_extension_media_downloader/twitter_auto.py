@@ -34,11 +34,11 @@ from textual.widgets import (
 
 if __package__:
     from . import ig_auto, twitter_posts_auto
-    from .login_check import launch_login_check
+    from .login_check import launch_browser, launch_login_check
 else:
     import ig_auto
     import twitter_posts_auto
-    from login_check import launch_login_check
+    from login_check import launch_browser, launch_login_check
 
 
 class TwitterAutoApp(App[int]):
@@ -565,10 +565,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, help="initial media file limit")
     twitter_posts_auto.add_media_arguments(parser)
     twitter_posts_auto.add_pacing_arguments(parser)
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--launch-browser",
+        action="store_true",
+        help="open the configured Chrome profile and exit when its last window closes",
+    )
+    modes.add_argument(
         "--login", action="store_true", help="check X sign-in in Chrome and exit"
     )
     args = parser.parse_args(argv)
+    if args.launch_browser:
+        return launch_browser("x", ig_auto.DEFAULT_ENV_FILE)
     if args.login:
         return launch_login_check("x", ig_auto.DEFAULT_ENV_FILE)
     try:
