@@ -556,6 +556,89 @@ def test_is_story_ad_label_and_advance_fallback(
     assert events == ["blur", "key:ArrowRight"]
 
 
+def test_skip_story_ad_checks_the_result_of_keyboard_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = []
+    url = "https://www.instagram.com/stories/demo/123/"
+
+    class Page:
+        class keyboard:
+            @staticmethod
+            def press(key: str) -> None:
+                events.append(key)
+
+    results = iter(["timeout", "next"])
+
+    def wait_for_advance(page, current_url, fingerprint, return_url, *, timeout_s):
+        assert current_url == url
+        assert fingerprint == ("", "ad-media")
+        assert timeout_s == 10
+        outcome = next(results)
+        events.append(outcome)
+        return outcome, url
+
+    monkeypatch.setattr(
+        ig_stories_auto, "read_story_fingerprint", lambda _: ("", "ad-media")
+    )
+    monkeypatch.setattr(
+        ig_stories_auto, "advance_to_next_story", lambda _: events.append("next button")
+    )
+    monkeypatch.setattr(ig_stories_auto, "blur_active_element", lambda _: None)
+    monkeypatch.setattr(ig_stories_auto, "wait_for_story_advance", wait_for_advance)
+
+    assert ig_stories_auto.skip_story_ad(Page(), url, None) == "next"
+    assert events == ["next button", "timeout", "ArrowRight", "next"]
+
+
+@pytest.mark.parametrize(
+    ("detected_ad", "current_media", "message", "expected"),
+    [
+        (
+            True,
+            "original",
+            "Stories/highlights query failed: this story or highlight has no files Instagram will return.",
+            True,
+        ),
+        (
+            True,
+            "another",
+            "Stories/highlights query failed: this story or highlight has no files Instagram will return.",
+            False,
+        ),
+        (
+            False,
+            "original",
+            "Stories/highlights query failed: this story or highlight has no files Instagram will return.",
+            False,
+        ),
+        (True, "original", "Failed to connect to Instagram.", False),
+    ],
+)
+def test_no_files_recheck_requires_ad_on_attempted_slide(
+    detected_ad: bool,
+    current_media: str,
+    message: str,
+    expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Page:
+        url = "https://www.instagram.com/stories/demo/"
+
+    page = Page()
+    monkeypatch.setattr(ig_stories_auto, "is_story_ad", lambda _: detected_ad)
+    monkeypatch.setattr(
+        ig_stories_auto, "read_story_fingerprint", lambda _: ("", current_media)
+    )
+    toast = ig_stories_auto.classify_toast(message)
+    assert (
+        ig_stories_auto.is_confirmed_ad_after_download_error(
+            page, toast, page.url, ("", "original")
+        )
+        is expected
+    )
+
+
 def test_is_story_ad_waits_for_header_sync_after_ad_transition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

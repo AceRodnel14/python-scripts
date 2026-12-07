@@ -1436,7 +1436,9 @@ SELECTOR_OVERLAY_JS = r"""
 """
 
 
-def click_post_page_download(page: Any, timeout_s: float = 15.0) -> bool:
+def click_post_page_download(
+    page: Any, timeout_s: float = 15.0, *, expected_code: str | None = None
+) -> bool:
     """Wait for Media Downloader's post/reel action-bar button and click it."""
     from playwright.sync_api import Error as PlaywrightError
 
@@ -1444,18 +1446,32 @@ def click_post_page_download(page: Any, timeout_s: float = 15.0) -> bool:
     while time.monotonic() < deadline:
         try:
             clicked = page.evaluate(
-                """() => {
+                r"""expected => {
                     const buttons = [...document.querySelectorAll('.md-download-btn[data-md-kind="post"]')];
-                    if (!buttons.length) return false;
-                    const visible = buttons.find((b) => {
+                    const visible = buttons.filter(b => {
                         const r = b.getBoundingClientRect();
                         return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
                     });
-                    const target = visible || buttons[0];
+                    let target = visible[0] || buttons[0];
+                    if (expected) {
+                        const code = path => path?.match(/\/(?:p|reels?)\/([^/?#]+)/)?.[1];
+                        if (code(location.pathname) !== expected) return false;
+                        const candidates = buttons.filter(button => button.getClientRects().length).map(button => {
+                            button.dispatchEvent(new CustomEvent("md:resolve", {bubbles: true}));
+                            const data = button.getAttribute("data-md-media");
+                            button.removeAttribute("data-md-media");
+                            const link = button.closest("article")?.querySelector("time")?.closest("a");
+                            return {button, id: (data && JSON.parse(data).code) || code(link?.pathname)};
+                        });
+                        target = candidates.find(item => item.id === expected)?.button;
+                        if (!target && candidates.length === 1 && !candidates[0].id) target = candidates[0].button;
+                    }
+                    if (!target || target.disabled || target.dataset.busy) return false;
                     target.scrollIntoView({ block: "center", inline: "nearest" });
                     target.click();
                     return true;
-                }"""
+                }""",
+                expected_code,
             )
             if clicked:
                 return True

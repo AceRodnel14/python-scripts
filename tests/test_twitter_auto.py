@@ -116,7 +116,6 @@ def test_x_pacing_controls_validate_and_pass_overrides(
             await pilot.pause()
             assert not app.query_one("#start", Button).disabled
             assert app._read_setup()[1] == [
-                "--single-tab",
                 "--batch-size",
                 "3",
                 "--item-delay-min",
@@ -268,6 +267,39 @@ def test_x_posts_wait_for_late_media(load_after: int) -> None:
     assert seconds_waited == load_after + 40
 
 
+def test_x_waits_for_known_media_on_permalink(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = twitter_posts_auto
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    post = "https://x.com/demo/status/101"
+    photo = worker.Attachment(0, "photo", f"{post}/photo/1")
+    video = worker.Attachment(1, "video", f"{post}/video/2")
+    target = worker.PostTarget(post, (photo.url, video.url), kinds=("photo", "video"))
+    page = MagicMock()
+    article = MagicMock()
+    article.locator.return_value.first.is_visible.return_value = True
+    find_article = MagicMock(side_effect=[None, article, article])
+    resolve = MagicMock(side_effect=[[photo], [photo, video]])
+    monkeypatch.setattr(worker, "post_article", find_article)
+    monkeypatch.setattr(worker, "open_target", MagicMock())
+    monkeypatch.setattr(worker, "resolved_attachments", resolve)
+
+    def download(*args):
+        assert find_article.call_count == 3
+        assert resolve.call_count == 2
+        return worker.DownloadResult(2, 2, "Saved 2 of 2 files.")
+
+    monkeypatch.setattr(worker, "click_download", download)
+    progress = worker.RunProgress(post)
+    args = Namespace(timeout=1, login_timeout=0, limit=None)
+    worker.download_post(
+        page, target, args, progress, None, lambda: False, attachment=None
+    )
+    assert page.wait_for_timeout.call_count == 2
+    assert progress.saved == 2
+
+
 def test_x_resume_keeps_legacy_photos_and_saved_video(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -334,7 +366,6 @@ def test_x_reposts_are_opt_in_in_the_launcher(
             await pilot.pause()
             assert reposts.disabled
             assert app._read_setup()[1] == [
-                "--single-tab",
                 "--media-type",
                 "videos",
                 "--scan-source",
@@ -470,6 +501,7 @@ def test_x_streams_download_before_requesting_more_posts(
     checkpoint = worker.Checkpoint(tmp_path / "state.json", {})
     progress = worker.RunProgress(url, tmp_path / "summary.txt")
     page = MagicMock(url="https://x.com/NASA")
+    detail = MagicMock()
     batch = MagicMock(
         side_effect=[
             worker.DownloadResult(1, 1, "Saved photo."),
@@ -512,13 +544,13 @@ def test_x_streams_download_before_requesting_more_posts(
             lambda: False,
             checkpoint=checkpoint,
             progress=progress,
-            on_scan_page=True,
+            detail_tab=lambda: detail,
         )
         == 0
     )
-    assert [call.args[1] for call in navigation.call_args_list] == [
-        f"{url}/photo/1",
-        f"{url}/video/2",
+    assert [call.args[:2] for call in navigation.call_args_list] == [
+        (detail, f"{url}/photo/1"),
+        (detail, f"{url}/video/2"),
     ]
     assert checkpoint.is_complete("101", None)
     assert progress.last_saved_post == url
@@ -538,7 +570,7 @@ def test_x_launcher_updates_live_panes_and_pauses(
 
     def command(url: str, flags: list[str]) -> list[str]:
         assert url == "https://x.com/NASA"
-        assert flags == ["--max-posts", "3", "--single-tab"]
+        assert flags == ["--max-posts", "3"]
         assert (
             Path(worker_command(url, flags)[2])
             == Path(twitter_posts_auto.__file__).resolve()

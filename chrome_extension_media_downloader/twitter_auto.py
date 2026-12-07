@@ -83,6 +83,7 @@ class TwitterAutoApp(App[int]):
         limit: int | None = None,
         scan_source: str = "posts",
         media_type: str = "both",
+        scan_mode: str = "as-you-go",
         pacing: twitter_posts_auto.DownloadPacing = twitter_posts_auto.DEFAULT_PACING,
     ) -> None:
         super().__init__()
@@ -92,6 +93,7 @@ class TwitterAutoApp(App[int]):
         self.initial_limit = str(limit) if limit is not None else ""
         self.initial_scan_source = scan_source
         self.initial_media_type = media_type
+        self.initial_scan_mode = scan_mode
         self.initial_pacing = pacing
         self.log_file = output_dir / "twitter_posts_auto.log"
         self.summary_file = output_dir / "twitter_posts_auto_summary.txt"
@@ -165,6 +167,14 @@ class TwitterAutoApp(App[int]):
                         allow_blank=False,
                         id="media-type",
                     )
+                with Vertical(classes="setup-option"):
+                    yield Label("Sequence")
+                    yield Select(
+                        twitter_posts_auto.profile_scan.SCAN_OPTIONS,
+                        value=self.initial_scan_mode,
+                        allow_blank=False,
+                        id="scan-mode",
+                    )
             with Collapsible(title="Download pacing", collapsed=True, id="pacing"):
                 yield Label("Posts per batch")
                 yield Input(
@@ -194,9 +204,6 @@ class TwitterAutoApp(App[int]):
                         type="integer",
                         id="delay-max",
                     )
-            yield Checkbox(
-                "Use one Chrome tab for profile runs", value=True, id="single-tab"
-            )
             yield Checkbox("Include reposts with media", id="include-reposts")
             yield Checkbox("Show live log alongside summary", value=True, id="show-log")
             yield Static("", id="validation", markup=False)
@@ -246,14 +253,13 @@ class TwitterAutoApp(App[int]):
                 if not value.isdecimal() or int(value) < 1:
                     raise ValueError(f"{name} must be a positive integer.")
                 flags.extend((flag, value))
-        if self.query_one("#single-tab", Checkbox).value:
-            flags.append("--single-tab")
-        else:
-            flags.append("--separate-tab")
         media_type = self.query_one("#media-type", Select).value
         if media_type in ("photos", "videos"):
             flags.extend(("--media-type", str(media_type)))
         if twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path):
+            mode = self.query_one("#scan-mode", Select).value
+            if mode == "full-first":
+                flags.extend(("--scan-mode", str(mode)))
             source = self.query_one("#scan-source", Select).value
             if source == "media":
                 flags.extend(("--scan-source", "media"))
@@ -289,6 +295,7 @@ class TwitterAutoApp(App[int]):
         self.query_one("#validation", Static).update(message)
         source = self.query_one("#scan-source", Select)
         source.disabled = profile is None
+        self.query_one("#scan-mode").disabled = profile is None
         self.query_one("#include-reposts", Checkbox).disabled = (
             profile is None or source.value == "media"
         )
@@ -321,16 +328,17 @@ class TwitterAutoApp(App[int]):
                 "The previous checkpoint will be backed up when you start over."
             )
         else:
-            completed = sum(indexes is None for indexes in checkpoint.media.values())
-            pending = (
-                len(
-                    checkpoint.media.keys()
-                    | checkpoint.posts.keys()
-                    | checkpoint.completed_kinds.keys()
-                )
-                - completed
+            media_type = str(self.query_one("#media-type", Select).value)
+            kind = twitter_posts_auto.MEDIA_TYPES[media_type]
+            ids = (
+                checkpoint.media.keys()
+                | checkpoint.posts.keys()
+                | checkpoint.completed_kinds.keys()
             )
-            info.update(f"Saved progress · {completed} completed · {pending} to check")
+            completed = sum(checkpoint.is_complete(post_id, kind) for post_id in ids)
+            info.update(
+                f"Account history ({media_type}) · {completed} completed · {len(ids) - completed} to check"
+            )
         start.label = (
             "Start fresh"
             if fresh
@@ -348,7 +356,7 @@ class TwitterAutoApp(App[int]):
             self._validate_setup()
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id == "scan-source":
+        if event.select.id in {"scan-source", "scan-mode", "media-type"}:
             self._validate_setup()
 
     def _command(self, url: str, flags: list[str]) -> list[str]:
@@ -575,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
             limit=args.limit,
             scan_source=args.scan_source,
             media_type=args.media_type,
+            scan_mode=args.scan_mode,
             pacing=pacing,
         )
         return int(app.run() or 0)

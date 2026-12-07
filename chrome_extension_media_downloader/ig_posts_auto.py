@@ -37,10 +37,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from . import profile_scan
+    from .ig_select_auto import click_post_page_download
+else:
+    import profile_scan
+    from ig_select_auto import click_post_page_download
+
 
 log = logging.getLogger("ig_posts_auto")
 browser_log = logging.getLogger("ig_posts_auto.browser")
@@ -126,15 +135,7 @@ class ToastState:
     seq: int = 0
 
 
-@dataclass(frozen=True)
-class GridTile:
-    code: str
-    href: str
-    top: float
-    left: float
-    width: float
-    height: float
-    has_btn: bool
+GridTile = profile_scan.GridTile
 
 
 def normalize_profile_url(url: str) -> str:
@@ -258,10 +259,10 @@ def parse_toast_counts(
     t = (text or "").strip()
     m = SAVED_OF_RE.search(t)
     if m:
-        return int(m.group(1)), int(m.group(2))
+        return int(m.group(1)), max(int(m.group(2)), progress_expected or 0)
     m = ONLY_OF_RE.search(t)
     if m:
-        return int(m.group(1)), int(m.group(2))
+        return int(m.group(1)), max(int(m.group(2)), progress_expected or 0)
     if t.startswith("Saved "):
         expected = progress_expected if progress_expected is not None else 1
         return 1, expected
@@ -287,7 +288,7 @@ def load_checkpoint(path: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("completed_codes"), list):
         return None
-    return data
+    return profile_scan.repair_legacy_checkpoint(data)
 
 
 def save_checkpoint(path: Path, data: dict[str, Any]) -> None:
@@ -374,11 +375,7 @@ def write_posts_summary(
 ) -> None:
     """Atomically write the plain-text profile posts summary file."""
     summary_file.parent.mkdir(parents=True, exist_ok=True)
-    match_label = (
-        "MATCH"
-        if total_saved_media == total_expected_media and mismatches_count == 0
-        else "MISMATCH"
-    )
+    match_label = "MATCH" if total_saved_media == total_expected_media else "MISMATCH"
     lines = [
         f"Status: {status}",
         f"Profile: @{username} ({profile_url})",
@@ -858,6 +855,7 @@ def click_tile_download(page: Any, tile: GridTile, timeout_s: float = 15.0) -> b
     """Scroll tile into view, hover to reveal Media Downloader's button, and click it."""
     from playwright.sync_api import Error as PlaywrightError
 
+    page.bring_to_front()
     selector = f'a[href="{tile.href}"]'
     link = page.locator(selector).first
     try:
@@ -1033,15 +1031,10 @@ def run_automation(args: argparse.Namespace) -> int:
 
     started_at = time.monotonic()
     cp_path = checkpoint_path_for(args.state_dir, username)
-    if args.fresh and not args.dry_run:
-        clear_checkpoint(cp_path)
-    checkpoint = None if args.fresh else load_checkpoint(cp_path)
-
     completed_codes: set[str] = set()
     resumed_codes: set[str] = set()
     prev_failed_codes: set[str] = set()
     failed_codes: set[str] = set()
-    max_cols_seen = 0
     rows_completed = 0
     saved_posts = 0
     total_saved_media = 0
@@ -1053,45 +1046,7 @@ def run_automation(args: argparse.Namespace) -> int:
     mismatches: list[str] = []
     resumed_history: list[dict[str, Any]] = []
     passed_resumed_block = False
-
-    if checkpoint is not None:
-        completed_codes = {
-            str(c) for c in checkpoint.get("completed_codes", []) if str(c)
-        }
-        resumed_codes = set(completed_codes)
-        prev_failed_codes = {
-            str(c)
-            for c in checkpoint.get("failed_codes", [])
-            if str(c) and str(c) not in completed_codes
-        }
-        failed_codes = set(prev_failed_codes)
-        rows_completed = int(checkpoint.get("rows_completed", 0))
-        saved_posts = int(checkpoint.get("saved_posts", len(completed_codes)))
-        total_saved_media = int(checkpoint.get("total_saved_media", 0))
-        total_expected_media = int(checkpoint.get("total_expected_media", 0))
-        new_posts_count = int(checkpoint.get("new_posts_count", 0))
-        records = list(checkpoint.get("records", []))
-        warnings = list(checkpoint.get("warnings", []))
-        errors = list(checkpoint.get("errors", []))
-        mismatches = list(checkpoint.get("mismatches", []))
-        resumed_history = list(checkpoint.get("resumed_history", []))
-        resumed_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        resume_entry = {
-            "resumed_at": resumed_at,
-            "skipped_count": len(resumed_codes),
-        }
-        resumed_history.append(resume_entry)
-        records.append({"kind": "resume_marker", **resume_entry})
-        log.info(
-            "Resuming @%s from checkpoint (%d completed post(s) will be skipped, %d failed post(s) will retry).",
-            username,
-            len(resumed_codes),
-            len(prev_failed_codes),
-        )
-
-    # Tracks all tiles already skipped or attempted during this session (including
-    # failures so the current run doesn't loop forever on a failing post).
-    processed_codes: set[str] = set(completed_codes)
+    previous_results: dict[str, dict[str, Any]] = {}
 
     pause_state = {"requested": False}
     prev_usr1_handler = None
@@ -1112,7 +1067,7 @@ def run_automation(args: argparse.Namespace) -> int:
         save_checkpoint(
             cp_path,
             {
-                "version": 1,
+                "version": 2,
                 "kind": "posts",
                 "username": username,
                 "url": profile_url,
@@ -1157,10 +1112,62 @@ def run_automation(args: argparse.Namespace) -> int:
             elapsed_seconds=int(time.monotonic() - started_at),
         )
 
-    flush_summary("running")
-
+    resources = ExitStack()
     try:
-        with sync_playwright() as pw:
+        if not args.dry_run:
+            resources.enter_context(profile_scan.profile_lock(cp_path))
+        if args.fresh and not args.dry_run:
+            clear_checkpoint(cp_path)
+        checkpoint = None if args.fresh else load_checkpoint(cp_path)
+        if checkpoint is not None:
+            completed_codes = {
+                str(c) for c in checkpoint.get("completed_codes", []) if str(c)
+            }
+            resumed_codes = set(completed_codes)
+            prev_failed_codes = {
+                str(c)
+                for c in checkpoint.get("failed_codes", [])
+                if str(c) and str(c) not in completed_codes
+            }
+            failed_codes = set(prev_failed_codes)
+            rows_completed = int(checkpoint.get("rows_completed", 0))
+            saved_posts = len(completed_codes)
+            total_saved_media = int(checkpoint.get("total_saved_media", 0))
+            total_expected_media = int(checkpoint.get("total_expected_media", 0))
+            new_posts_count = int(checkpoint.get("new_posts_count", 0))
+            records = list(checkpoint.get("records", []))
+            for record in records:
+                code = extract_post_code(record.get("url", ""))
+                if code:
+                    previous_results[code] = record
+            if previous_results:
+                total_saved_media = sum(
+                    record["saved"] for record in previous_results.values()
+                )
+                total_expected_media = sum(
+                    record["expected"] for record in previous_results.values()
+                )
+            warnings = list(checkpoint.get("warnings", []))
+            errors = list(checkpoint.get("errors", []))
+            mismatches = list(checkpoint.get("mismatches", []))
+            resumed_history = list(checkpoint.get("resumed_history", []))
+            resumed_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+            resume_entry = {
+                "resumed_at": resumed_at,
+                "skipped_count": len(resumed_codes),
+            }
+            resumed_history.append(resume_entry)
+            records.append({"kind": "resume_marker", **resume_entry})
+            log.info(
+                "Resuming @%s from checkpoint (%d completed post(s) will be skipped, %d failed post(s) will retry).",
+                username,
+                len(resumed_codes),
+                len(prev_failed_codes),
+            )
+
+        starting_rows = rows_completed
+        flush_summary("running")
+        with sync_playwright() as pw, ExitStack() as stack:
             try:
                 browser = pw.chromium.connect_over_cdp(cdp_url)
                 context = (
@@ -1180,7 +1187,10 @@ def run_automation(args: argparse.Namespace) -> int:
                     )
                 )
                 maybe_load_extension(browser, ext_dir)
-                page = context.pages[0] if context.pages else context.new_page()
+                tabs = profile_scan.ProfileTabs(
+                    context, stack, keep_open=lambda: keep_chrome_open
+                )
+                page = tabs.listing
 
                 def _on_console(msg: Any) -> None:
                     try:
@@ -1247,76 +1257,104 @@ def run_automation(args: argparse.Namespace) -> int:
 
             install_toast_observer(page)
 
-            # Wait briefly for initial grid tiles to render.
-            initial_deadline = time.monotonic() + 12.0
+            full_scan = args.scan_mode == "full-first"
+            initial_wait = profile_scan.IG_FULL_SCAN_IDLE_SECONDS if full_scan else 12.0
+            initial_deadline = time.monotonic() + initial_wait
             tiles = read_visible_tiles(page)
             while not tiles and time.monotonic() < initial_deadline:
                 time.sleep(0.5)
                 tiles = read_visible_tiles(page)
 
             if not tiles:
-                page_err = read_page_error(page)
-                extra = f" (page shows: {page_err})" if page_err else ""
-                msg = f"No post tiles found on {profile_url}{extra}."
-                log.info(msg)
-                notify(f"ℹ️ {msg}")
-                return 0
-
-            while True:
+                if error := read_page_error(page):
+                    raise RuntimeError(error)
                 if LOGIN_RE.search(page.url):
                     keep_chrome_open = True
-                    msg = f"Instagram redirected to login mid-run ({page.url})."
-                    log.error(msg)
-                    notify(f"⚠️ {msg}")
-                    return 2
-
-                page_err = read_page_error(page)
-                if page_err:
-                    msg = f"Instagram error on {page.url}: {page_err}"
-                    log.error(msg)
-                    notify(f"❌ {msg}")
-                    return 1
-
-                visible_now = read_visible_tiles(page)
-                unprocessed = [t for t in visible_now if t.code not in processed_codes]
-                if not unprocessed:
-                    log.info("Scrolling to load more posts on @%s...", username)
-                    unprocessed = scroll_for_more_tiles(page, processed_codes)
-                    if not unprocessed:
-                        break
-                    visible_now = read_visible_tiles(page)
-
-                visible_codes_in_order = [t.code for t in visible_now]
-                rows = group_tiles_into_rows(unprocessed)
-                for row in rows:
-                    max_cols_seen = max(max_cols_seen, len(row))
-
-                # If the only remaining visible row is shorter than the grid width
-                # (e.g., Instagram's 12-post batch cut a 5-column row at 2 tiles),
-                # scroll first to fill out the rest of the row before processing.
+                    raise RuntimeError("Instagram sign-in required.")
                 if (
-                    len(rows) == 1
-                    and max_cols_seen > 0
-                    and len(rows[0]) < max_cols_seen
+                    full_scan
+                    and not page.get_by_text(
+                        re.compile(r"no (?:posts|reels)(?: yet)?", re.IGNORECASE),
+                        exact=True,
+                    ).first.is_visible()
                 ):
-                    known_codes = processed_codes | {t.code for t in unprocessed}
-                    log.info(
-                        "Row %d currently has %d/%d tile(s); scrolling to check if more load...",
-                        rows_completed + 1,
-                        len(rows[0]),
-                        max_cols_seen,
+                    raise RuntimeError(
+                        "Instagram did not show grid tiles or an empty-grid message before the scan timed out."
                     )
-                    if scroll_for_more_tiles(page, known_codes):
-                        visible_now = read_visible_tiles(page)
-                        visible_codes_in_order = [t.code for t in visible_now]
-                        unprocessed = [
-                            t for t in visible_now if t.code not in processed_codes
-                        ]
-                        rows = group_tiles_into_rows(unprocessed)
-                        for row in rows:
-                            max_cols_seen = max(max_cols_seen, len(row))
+                log.info("No grid tiles found.")
 
-                current_row = rows[0]
+            inventory = profile_scan.LinkInventory(
+                None if args.dry_run else cp_path.with_suffix(".txt")
+            )
+
+            def scroll_grid(seen: set[str]) -> list[GridTile]:
+                nonlocal keep_chrome_open
+                new = (
+                    scroll_for_more_tiles(
+                        page, seen, wait_s=profile_scan.IG_FULL_SCAN_IDLE_SECONDS
+                    )
+                    if full_scan
+                    else scroll_for_more_tiles(page, seen)
+                )
+                if LOGIN_RE.search(page.url):
+                    keep_chrome_open = True
+                    raise RuntimeError("Instagram sign-in required.")
+                if error := read_page_error(page):
+                    raise RuntimeError(error)
+                return new
+
+            def paused() -> bool:
+                return pause_state["requested"]
+
+            rows = profile_scan.grid_rows(
+                tiles,
+                scroll_grid,
+                group_tiles_into_rows,
+                inventory,
+                resumed_codes,
+                paused,
+            )
+            if full_scan:
+                flush_summary("running", note="Collecting links before downloading.")
+            for current_row, visible_codes_in_order in profile_scan.sequence(
+                rows, args.scan_mode, lambda: page.goto("about:blank"), paused
+            ):
+                if rows_completed > starting_rows:
+                    delay_min = choose_row_delay_minutes(args.delay_min, args.delay_max)
+                    if args.dry_run:
+                        log.info(
+                            "[dry-run] Would sleep %d minute(s) after row %d before row %d.",
+                            delay_min,
+                            rows_completed,
+                            rows_completed + 1,
+                        )
+                    elif delay_min > 0:
+                        log.info(
+                            "Row %d complete. Sleeping %d minute(s) before row %d...",
+                            rows_completed,
+                            delay_min,
+                            rows_completed + 1,
+                        )
+                        paused_during_sleep = sleep_interruptible(
+                            delay_min * 60,
+                            stop_check=lambda: pause_state["requested"],
+                        )
+                        if paused_during_sleep:
+                            pause_note = (
+                                f"Paused after row {rows_completed} "
+                                f"({len(completed_codes)} completed post(s) saved to checkpoint)."
+                            )
+                            persist_checkpoint("paused")
+                            flush_summary("paused", note=pause_note)
+                            msg = (
+                                f"⏸️ Paused profile posts for @{username} ({profile_url}) after row {rows_completed} — "
+                                f"{saved_posts} post(s), {total_saved_media} media downloaded so far. "
+                                "Re-run with the same URL to resume."
+                            )
+                            log.info(msg)
+                            notify(msg)
+                            return 0
+
                 row_num = rows_completed + 1
                 log.info(
                     "Row %d: %d post(s) (%s)",
@@ -1326,7 +1364,7 @@ def run_automation(args: argparse.Namespace) -> int:
                 )
 
                 for col_idx, tile in enumerate(current_row, start=1):
-                    post_url = f"https://www.instagram.com{tile.href}"
+                    post_url = tile.url
                     tile_tag, passed_resumed_block = classify_resumed_tile(
                         tile.code,
                         visible_codes_in_order,
@@ -1345,7 +1383,6 @@ def run_automation(args: argparse.Namespace) -> int:
                     )
                     if args.dry_run:
                         log.info("[dry-run] Would click download for %s", post_url)
-                        processed_codes.add(tile.code)
                         if tile_tag == "NEW":
                             new_posts_count += 1
                         saved_posts += 1
@@ -1375,49 +1412,86 @@ def run_automation(args: argparse.Namespace) -> int:
                             )
                         continue
 
+                    download_page = page
                     before_seq = read_toast(page).seq
-                    if not click_tile_download(page, tile):
-                        page_err = read_page_error(page)
+                    clicked = not full_scan and click_tile_download(page, tile)
+                    if not clicked:
+                        if not full_scan:
+                            if LOGIN_RE.search(page.url):
+                                keep_chrome_open = True
+                                raise RuntimeError("Instagram sign-in required.")
+                            log.info(
+                                "Grid button unavailable for %s. Opening its permalink.",
+                                post_url,
+                            )
+                            download_page = tabs.detail()
+                            download_page.bring_to_front()
+                        response = download_page.goto(
+                            post_url, wait_until="domcontentloaded", timeout=30000
+                        )
+                        if LOGIN_RE.search(download_page.url):
+                            keep_chrome_open = True
+                            raise RuntimeError("Instagram sign-in required.")
+                        if (
+                            response and response.status >= 400
+                        ) or not profile_scan.matches_ig_permalink(
+                            download_page.url, tile.code
+                        ):
+                            failed_codes.add(tile.code)
+                            persist_checkpoint("running")
+                            log.warning("Could not open %s", post_url)
+                            continue
+                        install_toast_observer(download_page)
+                        before_seq = read_toast(download_page).seq
+                        clicked = click_post_page_download(
+                            download_page, expected_code=tile.code
+                        )
+                    if not clicked:
+                        page_err = read_page_error(download_page)
                         extra = f" (page shows: {page_err})" if page_err else ""
                         msg = (
                             f"Download button not found on row {row_num}, col {col_idx} "
                             f"({post_url}){extra}. Check that Media Downloader is enabled."
                         )
-                        if completed_codes or failed_codes:
-                            persist_checkpoint("error")
+                        failed_codes.add(tile.code)
+                        persist_checkpoint("error")
                         flush_summary("error", note=msg)
                         log.error(msg)
                         notify(f"⚠️ {msg}")
                         return 1
 
                     toast, progress_expected = wait_for_download_toast(
-                        page,
+                        download_page,
                         before_seq=before_seq,
                         timeout_s=args.stuck_timeout,
                     )
                     if toast is None:
-                        page_err = read_page_error(page)
+                        page_err = read_page_error(download_page)
                         extra = f" (page shows: {page_err})" if page_err else ""
                         msg = (
                             f"Stuck waiting {int(args.stuck_timeout)}s for download completion "
                             f"on row {row_num}, col {col_idx} ({post_url}){extra}. Please check manually."
                         )
-                        if completed_codes or failed_codes:
-                            persist_checkpoint("error")
+                        failed_codes.add(tile.code)
+                        persist_checkpoint("error")
                         flush_summary("error", note=msg)
                         log.error(msg)
                         notify(f"⚠️ {msg}")
                         return 1
 
-                    processed_codes.add(tile.code)
                     item_saved, item_expected = parse_toast_counts(
                         toast.text, toast.kind, progress_expected
                     )
+                    previous = previous_results.get(tile.code)
+                    if previous:
+                        item_expected = max(item_expected, previous["expected"])
+                        total_saved_media -= previous["saved"]
+                        total_expected_media -= previous["expected"]
                     item_mismatch = item_saved != item_expected
                     total_saved_media += item_saved
                     total_expected_media += item_expected
 
-                    if toast.kind == "error":
+                    if toast.kind == "error" or item_mismatch or item_saved <= 0:
                         log.error("Download error on %s: %s", post_url, toast.text)
                         errors.append(f"{post_url}: {toast.text}")
                         failed_codes.add(tile.code)
@@ -1501,69 +1575,32 @@ def run_automation(args: argparse.Namespace) -> int:
                     notify(msg)
                     return 0
 
-                if args.max_rows is not None and rows_completed >= args.max_rows:
+                if (
+                    args.max_rows is not None
+                    and rows_completed - starting_rows >= args.max_rows
+                ):
                     log.info("Reached --max-rows=%d limit; stopping.", args.max_rows)
-                    persist_checkpoint("paused")
                     break
 
-                # Check whether another row exists before sleeping 5-10 minutes.
-                more_tiles = [
-                    t for t in read_visible_tiles(page) if t.code not in processed_codes
-                ]
-                if not more_tiles:
-                    log.info(
-                        "Row %d done; scrolling to check for more rows...",
-                        rows_completed,
-                    )
-                    more_tiles = scroll_for_more_tiles(page, processed_codes)
-                if not more_tiles:
-                    log.info("No more rows found after row %d.", rows_completed)
-                    break
-
-                delay_min = choose_row_delay_minutes(args.delay_min, args.delay_max)
-                if args.dry_run:
-                    log.info(
-                        "[dry-run] Would sleep %d minute(s) after row %d before row %d.",
-                        delay_min,
-                        rows_completed,
-                        rows_completed + 1,
-                    )
-                elif delay_min > 0:
-                    log.info(
-                        "Row %d complete. Sleeping %d minute(s) before row %d...",
-                        rows_completed,
-                        delay_min,
-                        rows_completed + 1,
-                    )
-                    paused_during_sleep = sleep_interruptible(
-                        delay_min * 60,
-                        stop_check=lambda: pause_state["requested"],
-                    )
-                    if paused_during_sleep:
-                        pause_note = (
-                            f"Paused after row {rows_completed} "
-                            f"({len(completed_codes)} completed post(s) saved to checkpoint)."
-                        )
-                        persist_checkpoint("paused")
-                        flush_summary("paused", note=pause_note)
-                        msg = (
-                            f"⏸️ Paused profile posts for @{username} ({profile_url}) after row {rows_completed} — "
-                            f"{saved_posts} post(s), {total_saved_media} media downloaded so far. "
-                            "Re-run with the same URL to resume."
-                        )
-                        log.info(msg)
-                        notify(msg)
-                        return 0
-
-            finished_all = args.max_rows is None or rows_completed < args.max_rows
-            if finished_all and not args.dry_run:
-                clear_checkpoint(cp_path)
+            limited = (
+                args.max_rows is not None
+                and rows_completed - starting_rows >= args.max_rows
+            )
+            status = (
+                "paused"
+                if paused() or limited
+                else "completed_with_issues"
+                if failed_codes
+                else "completed"
+            )
+            persist_checkpoint(status)
 
             elapsed = int(time.monotonic() - started_at)
-            has_mismatch = total_saved_media != total_expected_media or bool(mismatches)
-            if has_mismatch:
+            if status == "paused":
+                summary = f"Paused @{username} after {rows_completed} row(s)."
+            elif failed_codes:
                 summary = (
-                    f"⚠️ Profile posts finished with media count mismatch for @{username} ({profile_url}) — "
+                    f"⚠️ Profile posts finished with unfinished downloads for @{username} ({profile_url}) — "
                     f"{saved_posts} post(s), {total_saved_media} media downloaded "
                     f"(expected {total_expected_media}) across {rows_completed} row(s) in {elapsed}s."
                 )
@@ -1578,11 +1615,14 @@ def run_automation(args: argparse.Namespace) -> int:
             if errors:
                 summary += f" Errors: {len(errors)}."
             flush_summary(
-                "completed_with_issues" if (errors or has_mismatch) else "completed"
+                status,
+                note=f"{len(failed_codes)} item(s) pending retry."
+                if failed_codes
+                else "",
             )
             log.info(summary)
             notify(summary)
-            return 0 if not (errors or has_mismatch) else 1
+            return int(bool(failed_codes))
     except KeyboardInterrupt:
         if completed_codes or failed_codes:
             persist_checkpoint("interrupted")
@@ -1599,6 +1639,7 @@ def run_automation(args: argparse.Namespace) -> int:
         )
         return 1
     finally:
+        resources.close()
         if not summary_state["finalized"]:
             try:
                 flush_summary("interrupted", note=interrupt_state["note"])
@@ -1619,6 +1660,7 @@ def build_parser() -> argparse.ArgumentParser:
             "with randomized whole-minute delays between rows and Discord alerts."
         )
     )
+    profile_scan.add_scan_mode(parser)
     parser.add_argument(
         "--env-file",
         type=Path,

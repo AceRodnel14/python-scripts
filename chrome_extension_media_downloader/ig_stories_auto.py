@@ -803,21 +803,52 @@ def is_header_ad(header: StoryHeaderState, expected_username: str = "") -> bool:
     return True
 
 
+# The active card can sit off center when Instagram shifts the story tray.
+# Playback and navigation controls belong to the active card, unlike preview media.
+STORY_CARD_BOUNDS_JS = """() => {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const visible = (r) => r.width > 0 && r.height > 0 &&
+        r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh;
+    const controls = document.querySelectorAll(
+        'svg[aria-label="Play"], svg[aria-label="Pause"], ' +
+        'svg[aria-label="Next"], svg[aria-label="Previous"]'
+    );
+    const isCard = (r) => visible(r) && r.top < vh * 0.2 &&
+        r.width >= 120 && r.height > vh * 0.45 && r.width <= r.height;
+    for (const control of controls) {
+        if (!visible(control.getBoundingClientRect())) continue;
+        for (let parent = control.parentElement; parent; parent = parent.parentElement) {
+            const bounds = parent.getBoundingClientRect();
+            if (isCard(bounds)) return bounds;
+        }
+    }
+    // The viewer can briefly render media before it adds its controls.
+    const media = [...document.querySelectorAll('video, img')].map(el => el.getBoundingClientRect())
+        .filter(r => visible(r) && r.width >= 120 && r.height > vh * 0.45)
+        .sort((a, b) => b.width * b.height - a.width * a.height);
+    if (media.length) return {left: media[0].left, right: media[0].right, top: 0};
+    return {left: vw / 2 - 300, right: vw / 2 + 300, top: 0};
+}"""
+
+
 def read_story_header_state(page: Any) -> StoryHeaderState:
-    """Read username, Ad/Sponsored label, and <time> presence from the center story header."""
+    """Read the profile link, ad label, and timestamp from the active card header."""
     from playwright.sync_api import Error as PlaywrightError
 
     try:
         raw = page.evaluate(
             """(reserved) => {
-                const vw = window.innerWidth || 1;
+                const card = ("""
+            + STORY_CARD_BOUNDS_JS
+            + """)();
                 const reservedSet = new Set(reserved);
                 const inHeader = (r) =>
                     r.width > 0 &&
                     r.height > 0 &&
-                    r.y >= 0 &&
-                    r.y < 160 &&
-                    Math.abs(r.x + r.width / 2 - vw / 2) < 300;
+                    r.y >= Math.max(0, card.top) &&
+                    r.y < card.top + 150 &&
+                    r.right > card.left && r.left < card.right;
 
                 let username = "";
                 const links = [];
@@ -839,14 +870,12 @@ def read_story_header_state(page: Any) -> StoryHeaderState:
                 }
 
                 const labels = [];
-                for (const el of document.querySelectorAll("span, div")) {
-                    if (el.children.length > 0) continue;
-                    if (el.closest("a")) continue;
-                    const text = (el.textContent || "").trim();
-                    if (!text || text.length > 20) continue;
-                    if (inHeader(el.getBoundingClientRect())) {
-                        labels.push(text);
-                    }
+                for (const el of document.querySelectorAll("span, div, [aria-label]")) {
+                    const accessibleLabel = el.getAttribute("aria-label")?.trim().toLowerCase();
+                    const hasText = el.children.length === 0 && !el.closest("a");
+                    const text = hasText ? el.textContent.trim().toLowerCase() : "";
+                    const label = [accessibleLabel, text].find(value => value === "ad" || value === "sponsored");
+                    if (label && inHeader(el.getBoundingClientRect())) labels.push(label);
                 }
 
                 const hasTime = [...document.querySelectorAll("time")].some((t) => {
@@ -908,7 +937,7 @@ def wait_for_story_header_sync(
 
 
 def is_story_ad(page: Any, expected_username: str = "") -> bool:
-    """Return True when the active center story card displays an 'Ad'/'Sponsored' label."""
+    """Return True when the active story card displays an 'Ad'/'Sponsored' label."""
     target_user = expected_username
     if not target_user and classify_url(getattr(page, "url", "")) == "story":
         target_user = extract_story_username(page.url)
@@ -935,8 +964,24 @@ def advance_to_next_story(page: Any) -> None:
     page.keyboard.press("ArrowRight")
 
 
+def skip_story_ad(page: Any, current_url: str, return_url: str | None) -> str:
+    """Advance past one ad, with one keyboard retry if its navigation control stalls."""
+    fingerprint = read_story_fingerprint(page)
+    advance_to_next_story(page)
+    outcome, _ = wait_for_story_advance(
+        page, current_url, fingerprint, return_url, timeout_s=10.0
+    )
+    if outcome == "timeout":
+        blur_active_element(page)
+        page.keyboard.press("ArrowRight")
+        outcome, _ = wait_for_story_advance(
+            page, current_url, fingerprint, return_url, timeout_s=10.0
+        )
+    return outcome
+
+
 def read_story_fingerprint(page: Any) -> tuple[str, str]:
-    """Return (time_datetime, active_media_src) for the active center story slide.
+    """Return (time_datetime, active_media_src) for the active story slide.
 
     Filters out hidden 0x0 background feed elements and side preview cards so
     slide transitions are detected even when Instagram keeps the URL at
@@ -947,12 +992,16 @@ def read_story_fingerprint(page: Any) -> tuple[str, str]:
     try:
         raw = page.evaluate(
             """() => {
-                const vw = window.innerWidth || 1;
+                const card = ("""
+            + STORY_CARD_BOUNDS_JS
+            + """)();
+                const center = (card.left + card.right) / 2;
+                const inCard = (r) => r.x + r.width / 2 >= card.left && r.x + r.width / 2 <= card.right;
                 const candidates = [];
                 for (const v of document.querySelectorAll("video")) {
                     const r = v.getBoundingClientRect();
                     const src = v.currentSrc || v.src || "";
-                    if (r.width > 200 && r.height > 200 && src) {
+                    if (r.width > 200 && r.height > 200 && src && inCard(r)) {
                         candidates.push({
                             src,
                             area: r.width * r.height,
@@ -963,7 +1012,7 @@ def read_story_fingerprint(page: Any) -> tuple[str, str]:
                 for (const img of document.querySelectorAll("img")) {
                     const r = img.getBoundingClientRect();
                     const src = img.currentSrc || img.src || "";
-                    if (r.width > 250 && r.height > 250 && src) {
+                    if (r.width > 250 && r.height > 250 && src && inCard(r)) {
                         candidates.push({
                             src,
                             area: r.width * r.height,
@@ -974,7 +1023,7 @@ def read_story_fingerprint(page: Any) -> tuple[str, str]:
                 candidates.sort(
                     (a, b) =>
                         (b.area - a.area) ||
-                        (Math.abs(a.cx - vw / 2) - Math.abs(b.cx - vw / 2))
+                        (Math.abs(a.cx - center) - Math.abs(b.cx - center))
                 );
                 const media = candidates.length ? candidates[0].src : "";
 
@@ -989,11 +1038,11 @@ def read_story_fingerprint(page: Any) -> tuple[str, str]:
                             h: r.height,
                         };
                     })
-                    .filter((t) => t.w > 0 && t.h > 0 && t.y < 150 && t.dt);
+                    .filter((t) => t.w > 0 && t.h > 0 && t.y >= Math.max(0, card.top) && t.y < card.top + 150 && t.dt && inCard({x:t.x, width:t.w}));
                 times.sort(
                     (a, b) =>
-                        Math.abs(a.x + a.w / 2 - vw / 2) -
-                        Math.abs(b.x + b.w / 2 - vw / 2)
+                        Math.abs(a.x + a.w / 2 - center) -
+                        Math.abs(b.x + b.w / 2 - center)
                 );
                 const dt = times.length ? times[0].dt : "";
                 return { dt, media };
@@ -1075,6 +1124,24 @@ def wait_for_download_complete(
                 return toast, progress_expected
         time.sleep(poll_s)
     return None, progress_expected
+
+
+def is_confirmed_ad_after_download_error(
+    page: Any, toast: ToastState, story_url: str, fingerprint: tuple[str, str]
+) -> bool:
+    """Recheck the attempted slide when Instagram returns no source files."""
+    if (
+        toast.kind != "error"
+        or "has no files instagram will return" not in toast.text.casefold()
+    ):
+        return False
+    expected_url = normalize_url(story_url)
+    if normalize_url(page.url) != expected_url or not is_story_ad(page):
+        return False
+    current_fingerprint = read_story_fingerprint(page)
+    return normalize_url(page.url) == expected_url and not story_fingerprint_changed(
+        fingerprint, current_fingerprint
+    )
 
 
 def wait_for_url_change(
@@ -1189,6 +1256,16 @@ def run_automation(args: argparse.Namespace) -> int:
             skipped_ads=skipped_ads,
             elapsed_seconds=int(time.monotonic() - started_at),
         )
+
+    def advance_past_ad(page: Any, story_url: str, return_url: str | None) -> None:
+        nonlocal skipped_ads
+        log.info("Skipping ad story (%d): %s", skipped_ads + 1, story_url)
+        if skip_story_ad(page, story_url, return_url) == "timeout":
+            raise RuntimeError(
+                "Instagram stayed on an ad after two attempts to advance."
+            )
+        skipped_ads += 1
+        flush_summary("running")
 
     flush_summary("running")
 
@@ -1420,8 +1497,13 @@ def run_automation(args: argparse.Namespace) -> int:
                             f"{total_saved_media} media {verb} (expected {total_expected_media}) in {elapsed}s"
                         )
                     else:
+                        outcome_label = (
+                            "⚠️ Stories finished with errors"
+                            if errors
+                            else "✅ Stories finished"
+                        )
                         summary = (
-                            f"✅ All currently available stories for {target_label} are downloaded! "
+                            f"{outcome_label} for {target_label}. "
                             f"({saved_count} story/stories across {len(stories_by_user)} user(s), "
                             f"{total_saved_media} media {verb} in {elapsed}s"
                         )
@@ -1445,23 +1527,7 @@ def run_automation(args: argparse.Namespace) -> int:
                         page.url
                     ) != normalize_url(current_url):
                         continue
-                    skipped_ads += 1
-                    ad_fp = read_story_fingerprint(page)
-                    log.info(
-                        "Skipping ad story (%d skipped): %s", skipped_ads, current_url
-                    )
-                    advance_to_next_story(page)
-                    outcome, _next_url = wait_for_story_advance(
-                        page,
-                        current_url,
-                        ad_fp,
-                        return_url_norm,
-                        timeout_s=10.0,
-                    )
-                    if outcome == "timeout":
-                        blur_active_element(page)
-                        page.keyboard.press("ArrowRight")
-                        time.sleep(0.5)
+                    advance_past_ad(page, current_url, return_url_norm)
                     continue
 
                 paused = False
@@ -1514,11 +1580,12 @@ def run_automation(args: argparse.Namespace) -> int:
                         time.sleep(0.2)
                         slide_fp = read_story_fingerprint(page)
 
+                if is_story_ad(page):
+                    continue
+
                 if slide_fp[0]:
                     log.info("Processing story: %s (ts=%s)", current_url, slide_fp[0])
                 else:
-                    if is_story_ad(page):
-                        continue
                     log.info("Processing story: %s", current_url)
 
                 story_user = extract_story_username(current_url)
@@ -1563,6 +1630,15 @@ def run_automation(args: argparse.Namespace) -> int:
                         log.error(msg)
                         notify(msg)
                         return 1
+
+                    if is_confirmed_ad_after_download_error(
+                        page, toast, current_url, slide_fp
+                    ):
+                        log.info(
+                            "Media Downloader returned no files for the confirmed ad."
+                        )
+                        advance_past_ad(page, current_url, return_url_norm)
+                        continue
 
                     log.info("Toast [%s]: %s", toast.kind, toast.text)
                     item_saved, item_expected = parse_toast_counts(

@@ -51,12 +51,15 @@ from textual.widgets import (
     RadioButton,
     RadioSet,
     RichLog,
+    Select,
     Static,
 )
 
 if __package__:
+    from . import profile_scan
     from .login_check import launch_login_check
 else:
+    import profile_scan
     from login_check import launch_login_check
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -301,7 +304,7 @@ def inspect_checkpoint(
         return None
     if not isinstance(data, dict) or not isinstance(data.get("completed_codes"), list):
         return None
-    return data
+    return profile_scan.repair_legacy_checkpoint(data)
 
 
 def build_child_command(
@@ -312,6 +315,7 @@ def build_child_command(
     verbose: bool,
     dry_run: bool,
     fresh: bool = False,
+    scan_mode: str = "as-you-go",
 ) -> list[str]:
     """Build the `uv run` command for the selected ig_*_auto.py script."""
     cmd = [
@@ -323,6 +327,8 @@ def build_child_command(
         "--env-file",
         str(env_file),
     ]
+    if action.key in PAUSABLE_ACTIONS:
+        cmd.extend(("--scan-mode", scan_mode))
     if verbose:
         cmd.append("--verbose")
     if dry_run:
@@ -446,12 +452,14 @@ class IgAutoApp(App[int]):
         self,
         *,
         initial_url: str = "",
+        scan_mode: str = "as-you-go",
         env_file: Path = DEFAULT_ENV_FILE,
         state_dir: Path = DEFAULT_STATE_DIR,
     ) -> None:
         super().__init__()
         self.env_file = env_file
         self.state_dir = state_dir
+        self.scan_mode = scan_mode
         self.pause_requested: bool = False
         self.env_values = load_dotenv_dict(env_file)
         self.initial_url = (
@@ -536,6 +544,12 @@ class IgAutoApp(App[int]):
                 classes="hidden",
             )
 
+            yield Select(
+                profile_scan.SCAN_OPTIONS,
+                value=self.scan_mode,
+                allow_blank=False,
+                id="scan-mode",
+            )
             yield Label("Output mode", classes="section-title")
             with Horizontal(id="mode-row"):
                 with RadioSet(id="mode-set"):
@@ -640,6 +654,9 @@ class IgAutoApp(App[int]):
         self._refresh_checkpoint_banner(effective_url)
 
     def _refresh_checkpoint_banner(self, effective_url: str) -> None:
+        self.query_one("#scan-mode").set_class(
+            self.selected_action_key not in PAUSABLE_ACTIONS, "hidden"
+        )
         cp = inspect_checkpoint(
             self.selected_action_key, effective_url, state_dir=self.state_dir
         )
@@ -761,6 +778,7 @@ class IgAutoApp(App[int]):
             verbose=verbose,
             dry_run=dry_run,
             fresh=fresh,
+            scan_mode=str(self.query_one("#scan-mode", Select).value),
         )
         mode_label = "verbose" if verbose else "silent"
         dry_label = " [dry-run]" if dry_run else ""
@@ -1008,6 +1026,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="check Instagram sign-in in Chrome and exit",
     )
+    profile_scan.add_scan_mode(parser)
     return parser
 
 
@@ -1016,7 +1035,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.login:
         return launch_login_check("ig", args.env_file)
-    app = IgAutoApp(initial_url=args.url, env_file=args.env_file)
+    app = IgAutoApp(
+        initial_url=args.url, env_file=args.env_file, scan_mode=args.scan_mode
+    )
     result = app.run()
     return int(result) if isinstance(result, int) else 0
 

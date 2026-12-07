@@ -17,7 +17,7 @@ import shutil
 import signal
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -26,11 +26,13 @@ from urllib.parse import urlsplit
 
 if __package__:
     from . import ig_posts_auto as media_downloader
+    from . import profile_scan
 else:
     import ig_posts_auto as media_downloader
+    import profile_scan
 
 if TYPE_CHECKING:
-    from playwright.sync_api import BrowserContext, Locator, Page
+    from playwright.sync_api import Locator, Page
 
 DEFAULT_PORT = 9223
 DEFAULT_PROFILE = Path.home() / ".mediadownloader-x-chrome-profile"
@@ -183,6 +185,7 @@ def add_pacing_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def add_media_arguments(parser: argparse.ArgumentParser) -> None:
+    profile_scan.add_scan_mode(parser)
     parser.add_argument(
         "--scan-source",
         choices=("posts", "media"),
@@ -208,6 +211,8 @@ class RunProgress:
     first_saved_post: str | None = None
     last_saved_post: str | None = None
     results: list[str] = field(default_factory=list)
+    scope: str = ""
+    unfinished: set[tuple[str, str | None]] = field(default_factory=set)
 
     def counts(self) -> str:
         return (
@@ -223,6 +228,8 @@ class RunProgress:
             f"Media files saved: {self.saved}\nPosts attempted: {self.attempted}\n"
             f"Completed posts skipped: {self.skipped}\nFailures: {self.failures}\n"
         )
+        if self.scope:
+            text += f"Profile scan: {self.scope}\nUnfinished selections attempted: {len(self.unfinished)}\n"
         if self.first_saved_post:
             text += (
                 f"First post saved: {self.first_saved_post}\n"
@@ -254,6 +261,7 @@ class Checkpoint:
     posts: dict[str, list[str] | None]
     media: dict[str, list[int] | None] = field(default_factory=dict)
     completed_kinds: dict[str, list[str]] = field(default_factory=dict)
+    expected: dict[str, int] = field(default_factory=dict)
 
     def is_complete(self, post_id: str, kind: str | None) -> bool:
         return (
@@ -273,6 +281,7 @@ class Checkpoint:
                 "posts": self.posts,
                 "media": self.media,
                 "completed_kinds": self.completed_kinds,
+                "expected": self.expected,
             },
         )
 
@@ -331,7 +340,13 @@ def read_checkpoint(path: Path) -> Checkpoint | None:
         for key, kinds in completed_kinds.items()
     ):
         raise RuntimeError(f"Invalid media types in {path}.")
-    return Checkpoint(path, posts, media, completed_kinds)
+    expected = stored.get("expected", {})
+    if not isinstance(expected, dict) or any(
+        not key.isascii() or not key.isdigit() or type(count) is not int or count < 1
+        for key, count in expected.items()
+    ):
+        raise RuntimeError(f"Invalid expected media counts in {path}.")
+    return Checkpoint(path, posts, media, completed_kinds, expected)
 
 
 @contextmanager
@@ -519,7 +534,7 @@ def photo_grid_posts(
                 address.hostname not in X_HOSTS
                 or not post
                 or post[1].casefold() != handle.casefold()
-                or not post[4]
+                or post[3] != "photo"
                 or post[2] in seen
             ):
                 continue
@@ -555,7 +570,9 @@ def click_download(page: Page, button: Locator, timeout: float) -> DownloadResul
     return DownloadResult(saved, total, toast.text)
 
 
-def post_article(page: Page, post_id: str, *, in_timeline: bool = False) -> Locator:
+def post_article(
+    page: Page, post_id: str, *, in_timeline: bool = False
+) -> Locator | None:
     articles = page.locator(TIMELINE_POST)
     main = articles.and_(page.locator(MAIN_POST))
     linked = articles.filter(
@@ -565,10 +582,17 @@ def post_article(page: Page, post_id: str, *, in_timeline: bool = False) -> Loca
             f'a[href*="in_reply_to={post_id}&"], a[href$="in_reply_to={post_id}"]'
         )
     )
-    return (linked if in_timeline else main.or_(linked)).first
+    if not in_timeline and main.first.is_visible():
+        return main.first
+    # A quoting post can also link to the requested ID. Use the article's own ID.
+    for index, row in enumerate(linked.evaluate_all(TIMELINE_MEDIA, MEDIA_LINK)):
+        if row[0] == post_id:
+            return linked.nth(index)
+    # On a permalink the main article can still be rendering.
+    return None if in_timeline else main.first
 
 
-def scan_button(page: Page, target: PostTarget, post_id: str) -> Locator:
+def scan_button(page: Page, target: PostTarget, post_id: str) -> Locator | None:
     if target.tile:
         path = urlsplit(target.tile).path
         return (
@@ -576,7 +600,8 @@ def scan_button(page: Page, target: PostTarget, post_id: str) -> Locator:
             .filter(has=page.locator(TILE_BUTTON))
             .first.locator(TILE_BUTTON)
         )
-    return post_article(page, post_id, in_timeline=True).locator(POST_BUTTON).first
+    article = post_article(page, post_id, in_timeline=True)
+    return article.locator(POST_BUTTON).first if article is not None else None
 
 
 def notify_discord(args: argparse.Namespace, status: str, detail: str) -> None:
@@ -678,7 +703,7 @@ def download_post(
     before_click: Callable[[], bool],
     *,
     attachment: tuple[str, int] | None,
-    on_scan_page: bool = False,
+    detail_tab: Callable[[], Page] | None = None,
 ) -> None:
     from playwright.sync_api import Error as PlaywrightError
 
@@ -688,6 +713,7 @@ def download_post(
     legacy = checkpoint.posts.get(post_id, []) if checkpoint else []
     old_photos = None if legacy is None else {int(index) - 1 for index in legacy}
     kind, only = attachment if attachment else (target.kind, None)
+    on_scan_page = detail_tab is not None
 
     def is_saved(item: Attachment) -> bool:
         return item.index in confirmed or (
@@ -716,68 +742,99 @@ def download_post(
         progress.record(f"{post}: {result.text}")
         return result
 
+    expected = checkpoint.expected.get(post_id, 0) if checkpoint else 0
+
+    def remember_size(size: int) -> None:
+        nonlocal expected
+        if size > expected:
+            expected = size
+            if checkpoint:
+                checkpoint.expected[post_id] = size
+                checkpoint.save()
+
     def mark_complete(completed: set[str]) -> None:
         if checkpoint is None or not completed:
             return
+        completed.update(checkpoint.completed_kinds.get(post_id, ()))
         if completed == {"photo", "video"}:
             checkpoint.media[post_id] = None
+            checkpoint.expected.pop(post_id, None)
             checkpoint.completed_kinds.pop(post_id, None)
         else:
-            checkpoint.completed_kinds[post_id] = sorted(
-                completed.union(checkpoint.completed_kinds.get(post_id, ()))
-            )
+            checkpoint.completed_kinds[post_id] = sorted(completed)
         checkpoint.save()
 
-    def open_post() -> tuple[Locator, list[Attachment], tuple[str, ...]]:
+    def use_detail_tab() -> None:
+        nonlocal page, on_scan_page
+        if detail_tab is not None:
+            page = detail_tab()
+        on_scan_page = False
+
+    discovered = visible_attachments(post, target.attachments, target.kinds)
+    known_attachments = {(item.index, item.kind) for item in discovered}
+    if attachment is not None:
+        known_attachments.add((attachment[1], attachment[0]))
+
+    def open_post() -> tuple[Locator, list[Attachment], list[Attachment] | None]:
+        use_detail_tab()
         open_target(page, post, args.timeout, args.login_timeout)
-        article = post_article(page, post_id)
-        article.wait_for(state="visible", timeout=args.timeout * 1000)
-        rows = article.evaluate_all(TIMELINE_MEDIA, MEDIA_LINK)
-        row = next((row for row in rows if row[0] == post_id), None)
-        kinds = tuple(row[4]) if row else ()
-        links = tuple(row[1]) if row else ()
-        return (
-            article.locator(POST_BUTTON).first,
-            visible_attachments(post, links, kinds),
-            kinds,
-        )
+
+        def is_target(url: str) -> bool:
+            address = urlsplit(url)
+            match = POST_PATH.fullmatch(address.path)
+            return (
+                address.hostname in X_HOSTS
+                and match is not None
+                and match[2] == post_id
+                and match[3] is None
+            )
+
+        page.wait_for_url(is_target, timeout=args.timeout * 1000)
+        deadline = time.monotonic() + args.timeout
+        while True:
+            article = post_article(page, post_id)
+            if article is not None:
+                button = article.locator(POST_BUTTON).first
+                if button.is_visible():
+                    exact = resolved_attachments(button, post, args.timeout)
+                    items = exact
+                    if items is None:
+                        rows = article.evaluate_all(TIMELINE_MEDIA, MEDIA_LINK)
+                        row = next((row for row in rows if row[0] == post_id), None)
+                        items = (
+                            visible_attachments(post, tuple(row[1]), tuple(row[4]))
+                            if row
+                            else []
+                        )
+                    available = {(item.index, item.kind) for item in items}
+                    if (
+                        items
+                        and len(items) >= expected
+                        and known_attachments <= available
+                    ):
+                        return button, items, exact
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"Post or its known attachments did not load in time at {post}."
+                )
+            page.wait_for_timeout(min(250, remaining * 1000))
 
     progress.update("Running", f"Downloading attachments from {post}")
-    if on_scan_page:
-        button = scan_button(page, target, post_id)
-        items = visible_attachments(post, target.attachments, target.kinds)
-        kinds = target.kinds
+    button = scan_button(page, target, post_id) if on_scan_page else None
+    if button is None or not button.is_visible():
+        button, items, exact = open_post()
     else:
-        button, items, kinds = open_post()
-
-    exact = (
-        resolved_attachments(button, post, args.timeout)
-        if button.is_visible()
-        else None
-    )
-    if (
-        on_scan_page
-        and exact is None
-        and (
-            target.tile
-            or not items
-            or (kind is not None and all(item.kind != kind for item in items))
-        )
-    ):
-        button, items, kinds = open_post()
-        exact = (
-            resolved_attachments(button, post, args.timeout)
-            if button.is_visible()
-            else None
-        )
-        on_scan_page = False
+        items = discovered
+        exact = resolved_attachments(button, post, args.timeout)
+        if exact is None and (
+            target.tile or not items or kind is not None or args.limit is not None
+        ):
+            button, items, exact = open_post()
     if exact is not None:
         items = exact
-    complete_catalog = exact is not None or (
-        bool(items)
-        and {item.kind for item in items} == set(kinds)
-        and [item.index for item in items] == list(range(len(items)))
-    )
+    remember_size(len(items))
+    complete_catalog = bool(exact) and len(exact) >= expected
     remaining = None if args.limit is None else args.limit - progress.saved
     all_types_selected = kind is None or (
         exact is not None and all(item.kind == kind for item in exact)
@@ -788,42 +845,48 @@ def download_post(
         and only is None
         and all_types_selected
         and fits
-        and not any(map(is_saved, items))
+        and (
+            not any(map(is_saved, items))
+            or (exact is None and kind is None and remaining is None)
+        )
     ):
         result = attempt(button)
         if result is None:
             return
-        if result.total and result.saved == result.total:
+        remember_size(result.total)
+        if (
+            result.total >= expected
+            and result.saved == result.total
+            and (exact is None or len(exact) == result.total)
+        ):
             mark_complete({"photo", "video"})
             return
         if on_scan_page:
-            button, items, kinds = open_post()
-            exact = (
-                resolved_attachments(button, post, args.timeout)
-                if button.is_visible()
-                else None
-            )
-            if exact is not None:
-                items = exact
-            complete_catalog = exact is not None or (
-                bool(items)
-                and {item.kind for item in items} == set(kinds)
-                and [item.index for item in items] == list(range(len(items)))
-            )
+            button, items, exact = open_post()
+            remember_size(len(items))
+            complete_catalog = bool(exact) and len(exact) >= expected
             if not result.total and kind is None and items:
                 result = attempt(button)
                 if result is None:
                     return
-                if result.total and result.saved == result.total:
+                remember_size(result.total)
+                if (
+                    result.total >= expected
+                    and result.saved == result.total
+                    and (exact is None or len(exact) == result.total)
+                ):
                     mark_complete({"photo", "video"})
                     return
-        if result.total > len(items):
+        if result.total >= expected and result.total > 0:
+            complete_catalog = [item.index for item in items] == list(
+                range(result.total)
+            )
+        if expected > len(items):
             complete_catalog = False
-            progress.failures += 1
             logging.error(
                 "Found only %s of %s attachment links for %s.",
                 len(items),
-                result.total,
+                expected,
                 post,
             )
 
@@ -849,6 +912,7 @@ def download_post(
             "Running", f"Opening {item.kind} attachment {item.index + 1} of {post}"
         )
         try:
+            use_detail_tab()
             open_target(page, item.url, args.timeout, args.login_timeout)
             page.wait_for_url(
                 lambda url: (
@@ -883,18 +947,9 @@ def download_post(
                 if all(is_saved(item) for item in items if item.kind == media_kind)
             }
         )
-
-
-@contextmanager
-def restore_scan_position(page: Page, args: argparse.Namespace) -> Iterator[None]:
-    url = page.url
-    scroll = page.evaluate("window.scrollY")
-    try:
-        yield
-    finally:
-        if page.url != url and not requires_sign_in(page):
-            open_target(page, url, args.timeout, args.login_timeout)
-            page.evaluate("position => window.scrollTo(0, position)", scroll)
+    elif only is None and (args.limit is None or progress.saved < args.limit):
+        progress.failures += 1
+        progress.record(f"{post}: attachment count unconfirmed. Kept for retry.")
 
 
 def download_posts(
@@ -906,7 +961,7 @@ def download_posts(
     checkpoint: Checkpoint | None = None,
     attachment: tuple[str, int] | None = None,
     progress: RunProgress | None = None,
-    on_scan_page: bool = False,
+    detail_tab: Callable[[], Page] | None = None,
 ) -> int:
     from playwright.sync_api import Error as PlaywrightError
 
@@ -962,29 +1017,37 @@ def download_posts(
             attempted_posts.add(post_id)
             progress.attempted += 1
         logging.info("Post %s: %s", progress.attempted, post)
-        progress.update("Running", f"Opening {post}")
-        with restore_scan_position(page, args) if on_scan_page else nullcontext():
-            try:
-                download_post(
-                    page,
-                    target,
-                    args,
-                    progress,
-                    checkpoint,
-                    before_click,
-                    attachment=attachment,
-                    on_scan_page=on_scan_page,
-                )
-            except (SignInRequired, UnconfirmedDownload):
-                raise
-            except (RuntimeError, PlaywrightError) as err:
-                progress.failures += 1
-                message = f"Could not download {post}: {err}".partition("\n")[0]
-                logging.error("%s", message)
-                progress.record(message)
+        if checkpoint:
+            progress.unfinished.add((post_id, target.kind))
+            if post_id not in checkpoint.media:
+                checkpoint.media[post_id] = []
+                checkpoint.save()
+        progress.update("Running", f"Downloading {post}")
+        try:
+            download_post(
+                page,
+                target,
+                args,
+                progress,
+                checkpoint,
+                before_click,
+                attachment=attachment,
+                detail_tab=detail_tab,
+            )
+        except (SignInRequired, UnconfirmedDownload):
+            raise
+        except (RuntimeError, PlaywrightError) as err:
+            progress.failures += 1
+            message = f"Could not download {post}: {err}".partition("\n")[0]
+            logging.error("%s", message)
+            progress.record(message)
+        if checkpoint:
+            for kind in (None, "photo", "video"):
+                if checkpoint.is_complete(post_id, kind):
+                    progress.unfinished.discard((post_id, kind))
         if (
             progress.attempted == args.max_posts
-            or progress.saved == args.limit
+            or (args.limit is not None and progress.saved >= args.limit)
             or pause_requested()
         ):
             break
@@ -1003,39 +1066,6 @@ def download_posts(
     return int(progress.failures > 0)
 
 
-@contextmanager
-def working_tab(
-    context: BrowserContext, *, reuse_url: str | None = None
-) -> Iterator[Page]:
-    from playwright.sync_api import Error as PlaywrightError
-
-    existing = next(
-        (
-            tab
-            for tab in context.pages
-            if reuse_url and tab.url.casefold() == reuse_url.casefold()
-        ),
-        None,
-    )
-    page = existing if existing is not None else context.new_page()
-    try:
-        yield page
-    finally:
-        try:
-            if existing is None:
-                page.close()
-            elif (
-                reuse_url is not None
-                and not page.is_closed()
-                and page.url != reuse_url
-                and urlsplit(page.url).hostname in X_HOSTS
-                and not requires_sign_in(page)
-            ):
-                page.goto(reuse_url, wait_until="domcontentloaded", timeout=5000)
-        except PlaywrightError:
-            logging.debug("Could not restore or close the working tab", exc_info=True)
-
-
 def profile_posts(
     page: Page,
     handle: str,
@@ -1045,7 +1075,7 @@ def profile_posts(
 ) -> Iterator[PostTarget]:
     kind = MEDIA_TYPES[args.media_type]
     if args.scan_source == "posts":
-        logging.info("Scanning Posts and downloading as each post appears.")
+        logging.info("Scanning Posts.")
         progress.update("Scanning Posts")
         open_target(page, args.url, args.timeout, args.login_timeout)
         page.evaluate("window.scrollTo(0, 0)")
@@ -1130,7 +1160,7 @@ def run(
             attachment = (
                 (post_match[3], int(post_match[4]) - 1) if post_match[4] else None
             )
-            with working_tab(context) as page:
+            with profile_scan.working_tab(context) as page:
                 return download_posts(
                     page,
                     iter((post,)),
@@ -1145,31 +1175,43 @@ def run(
         handle = profile[1]
         with (
             profile_checkpoint(args.state_dir, handle, fresh=args.fresh) as checkpoint,
-            working_tab(
-                context, reuse_url=target if args.single_tab else None
-            ) as timeline,
+            ExitStack() as stack,
         ):
+            tabs = profile_scan.ProfileTabs(context, stack)
+            timeline = tabs.listing
+            logging.info("Opened the X profile listing tab.")
             logging.info("Profile progress: %s", checkpoint.path)
+            progress.scope = f"{args.scan_source}, {args.media_type}, {args.scan_mode}"
             posts = profile_posts(timeline, handle, args, pause_requested, progress)
-            if args.single_tab:
-                return download_posts(
-                    timeline,
-                    posts,
-                    args,
-                    pause_requested,
-                    checkpoint=checkpoint,
-                    progress=progress,
-                    on_scan_page=True,
-                )
-            with working_tab(context) as reader:
-                return download_posts(
-                    reader,
-                    posts,
-                    args,
-                    pause_requested,
-                    checkpoint=checkpoint,
-                    progress=progress,
-                )
+            inventories: dict[str, profile_scan.LinkInventory] = {}
+
+            def discovered() -> Iterator[PostTarget]:
+                for item in posts:
+                    scope = f"{args.scan_source}_{item.kind or 'both'}"
+                    if args.scan_source == "posts" and args.include_reposts:
+                        scope += "_with_reposts"
+                    if scope not in inventories:
+                        path = args.state_dir / f"x_{handle.casefold()}_{scope}.txt"
+                        inventories[scope] = profile_scan.LinkInventory(path)
+                        logging.info("Link inventory: %s", path)
+                    inventories[scope].remember([item.url])
+                    yield item
+
+            queue = profile_scan.sequence(
+                discovered(),
+                args.scan_mode,
+                lambda: timeline.goto("about:blank"),
+                pause_requested,
+            )
+            return download_posts(
+                timeline,
+                queue,
+                args,
+                pause_requested,
+                checkpoint=checkpoint,
+                progress=progress,
+                detail_tab=tabs.detail if args.scan_mode == "as-you-go" else None,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1186,19 +1228,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="include reposted photos and videos from the account's Posts tab",
     )
+    # Accept the older CLI switches so existing commands still run.
     tab_mode = parser.add_mutually_exclusive_group()
-    tab_mode.add_argument(
-        "--single-tab",
-        action="store_true",
-        default=True,
-        help="scan and download profile media in the same Chrome tab (default)",
-    )
-    tab_mode.add_argument(
-        "--separate-tab",
-        dest="single_tab",
-        action="store_false",
-        help="use a separate Chrome tab to download from each post page",
-    )
+    tab_mode.add_argument("--single-tab", action="store_true", help=argparse.SUPPRESS)
+    tab_mode.add_argument("--separate-tab", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--max-posts",
         type=int,
@@ -1292,6 +1325,14 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
+    if (
+        args.single_tab
+        and args.scan_mode == "as-you-go"
+        and PROFILE_PATH.fullmatch(urlsplit(args.url).path)
+    ):
+        logging.warning(
+            "Scan as you go now keeps a listing tab and opens a detail tab when needed."
+        )
     progress = RunProgress(
         args.url, args.summary_file.expanduser() if args.summary_file else None
     )
