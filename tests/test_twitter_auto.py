@@ -703,3 +703,189 @@ def test_x_worker_summary_reports_latest_progress(tmp_path: Path) -> None:
     )
     assert progress.counts() in text
     assert "Saved first.jpg.\nSaved second.jpg.\n" in text
+
+
+def test_x_media_photos_confirm_complete_without_react_props(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    worker = twitter_posts_auto
+    profile = "https://x.com/demo"
+    single = f"{profile}/status/101"
+    multi = f"{profile}/status/102"
+    mixed = f"{profile}/status/103"
+    rows_by_url = {
+        single: [["101", [f"{single}/photo/1"], None, f"{single}/photo/1", ["photo"]]],
+        multi: [
+            [
+                "102",
+                [f"{multi}/photo/1", f"{multi}/photo/2", f"{multi}/photo/3"],
+                None,
+                f"{multi}/photo/1",
+                ["photo"],
+            ]
+        ],
+        mixed: [
+            [
+                "103",
+                [f"{mixed}/photo/1", f"{mixed}/video/2"],
+                None,
+                f"{mixed}/photo/1",
+                ["photo", "video"],
+            ]
+        ],
+    }
+
+    page = MagicMock(url="about:blank")
+    article = MagicMock()
+    article.locator.return_value.first.is_visible.return_value = True
+    article.evaluate_all.side_effect = lambda *_args: rows_by_url[page.url]
+
+    def open_target(_page, url, *_args):
+        page.url = url
+
+    saved_urls: list[str] = []
+
+    def click_download(_page, _button, _timeout):
+        saved_urls.append(page.url)
+        return worker.DownloadResult(1, 1, "Saved file. Date set.")
+
+    monkeypatch.setattr(worker, "open_target", open_target)
+    monkeypatch.setattr(worker, "post_article", MagicMock(return_value=article))
+    monkeypatch.setattr(worker, "resolved_attachments", MagicMock(return_value=None))
+    monkeypatch.setattr(worker, "click_download", click_download)
+    args = Namespace(
+        pacing=worker.DownloadPacing(5, 0, 0, 0, 0),
+        timeout=5,
+        login_timeout=5,
+        limit=None,
+        max_posts=None,
+        setup_only=False,
+        webhook_url=None,
+    )
+    checkpoint = worker.Checkpoint(tmp_path / "state.json", {})
+    progress = worker.RunProgress(profile, tmp_path / "summary.txt")
+    targets = [
+        worker.PostTarget(url, (f"{url}/photo/1",), kind="photo", tile=f"{url}/photo/1")
+        for url in (single, multi, mixed)
+    ]
+
+    assert (
+        worker.download_posts(
+            page,
+            iter(targets),
+            args,
+            lambda: False,
+            checkpoint=checkpoint,
+            progress=progress,
+        )
+        == 0
+    )
+    assert saved_urls == [
+        f"{single}/photo/1",
+        f"{multi}/photo/1",
+        f"{multi}/photo/2",
+        f"{multi}/photo/3",
+        f"{mixed}/photo/1",
+    ]
+    assert progress.saved == 5
+    assert progress.failures == 0
+    assert progress.unfinished == set()
+    stored = worker.read_checkpoint(checkpoint.path)
+    assert stored is not None
+    assert stored.is_complete("101", None)
+    assert stored.is_complete("102", None)
+    assert stored.is_complete("103", "photo")
+    assert not stored.is_complete("103", "video")
+
+    # Resuming the same photo pass skips all three completed selections cleanly.
+    resumed = worker.RunProgress(profile, tmp_path / "summary2.txt")
+    assert (
+        worker.download_posts(
+            page,
+            iter(targets),
+            args,
+            lambda: False,
+            checkpoint=stored,
+            progress=resumed,
+        )
+        == 0
+    )
+    assert resumed.skipped == 3
+    assert resumed.attempted == 0
+    assert resumed.failures == 0
+
+
+@pytest.mark.parametrize(
+    ("links", "kinds"),
+    [
+        (["https://x.com/demo/status/201/photo/1"], ["photo", "video"]),
+        (
+            [
+                "https://x.com/demo/status/201/photo/1",
+                "https://x.com/demo/status/201/photo/3",
+            ],
+            ["photo"],
+        ),
+    ],
+)
+def test_x_incomplete_dom_catalog_stays_unconfirmed_for_retry(
+    links: list[str],
+    kinds: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    worker = twitter_posts_auto
+    post = "https://x.com/demo/status/201"
+    page = MagicMock(url="about:blank")
+    article = MagicMock()
+    article.locator.return_value.first.is_visible.return_value = True
+    article.evaluate_all.return_value = [["201", links, None, links[0], kinds]]
+    monkeypatch.setattr(
+        worker, "open_target", lambda _page, url, *_args: setattr(page, "url", url)
+    )
+    monkeypatch.setattr(worker, "post_article", MagicMock(return_value=article))
+    monkeypatch.setattr(worker, "resolved_attachments", MagicMock(return_value=None))
+    monkeypatch.setattr(
+        worker,
+        "click_download",
+        MagicMock(return_value=worker.DownloadResult(1, 1, "Saved file.")),
+    )
+    checkpoint = worker.Checkpoint(tmp_path / "state.json", {})
+    progress = worker.RunProgress(post, tmp_path / "summary.txt")
+    args = Namespace(timeout=5, login_timeout=5, limit=None)
+
+    worker.download_post(
+        page,
+        worker.PostTarget(post, (links[0],), kind="photo", tile=links[0]),
+        args,
+        progress,
+        checkpoint,
+        lambda: False,
+        attachment=None,
+    )
+
+    assert progress.failures == 1
+    assert any("attachment count unconfirmed" in line for line in progress.results)
+    assert not checkpoint.is_complete("201", "photo")
+
+
+def test_x_resolved_attachments_targets_button_parent() -> None:
+    button = MagicMock()
+    button.evaluate.return_value = ["photo", "video"]
+    post = "https://x.com/demo/status/101"
+
+    result = twitter_posts_auto.resolved_attachments(button, post, 5)
+
+    assert result == [
+        twitter_posts_auto.Attachment(0, "photo", f"{post}/photo/1"),
+        twitter_posts_auto.Attachment(1, "video", f"{post}/video/2"),
+    ]
+    script = button.evaluate.call_args.args[0]
+    assert "button.parentElement || button" in script
+    assert "target.dispatchEvent" in script

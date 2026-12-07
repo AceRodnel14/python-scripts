@@ -670,17 +670,19 @@ def resolved_attachments(
     # On the other layout, the worker can use the post's own attachment links.
     kinds = button.evaluate(
         """(button, id) => {
-            button.setAttribute('data-md-want', id);
+            const target = button.parentElement || button;
+            target.removeAttribute('data-md-media');
+            target.setAttribute('data-md-want', id);
             try {
-                button.dispatchEvent(new CustomEvent('md:resolve', { bubbles: true }));
-                const post = JSON.parse(button.getAttribute('data-md-media') || 'null');
+                target.dispatchEvent(new CustomEvent('md:resolve', { bubbles: true }));
+                const post = JSON.parse(target.getAttribute('data-md-media') || 'null');
                 if (post?.id !== id || !Array.isArray(post.media)) return null;
                 return post.media.map(item =>
                     item.type === 'video' || item.type === 'animated_gif' ? 'video' : 'photo'
                 );
             } finally {
-                button.removeAttribute('data-md-want');
-                button.removeAttribute('data-md-media');
+                target.removeAttribute('data-md-want');
+                target.removeAttribute('data-md-media');
             }
         }""",
         post.rsplit("/", 1)[1],
@@ -775,7 +777,9 @@ def download_post(
     if attachment is not None:
         known_attachments.add((attachment[1], attachment[0]))
 
-    def open_post() -> tuple[Locator, list[Attachment], list[Attachment] | None]:
+    def open_post() -> tuple[
+        Locator, list[Attachment], list[Attachment] | None, tuple[str, ...]
+    ]:
         use_detail_tab()
         open_target(page, post, args.timeout, args.login_timeout)
 
@@ -801,18 +805,21 @@ def download_post(
                     if items is None:
                         rows = article.evaluate_all(TIMELINE_MEDIA, MEDIA_LINK)
                         row = next((row for row in rows if row[0] == post_id), None)
+                        kinds = tuple(row[4]) if row else ()
                         items = (
-                            visible_attachments(post, tuple(row[1]), tuple(row[4]))
+                            visible_attachments(post, tuple(row[1]), kinds)
                             if row
                             else []
                         )
+                    else:
+                        kinds = tuple(dict.fromkeys(item.kind for item in items))
                     available = {(item.index, item.kind) for item in items}
                     if (
                         items
                         and len(items) >= expected
                         and known_attachments <= available
                     ):
-                        return button, items, exact
+                        return button, items, exact, kinds
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError(
@@ -820,21 +827,42 @@ def download_post(
                 )
             page.wait_for_timeout(min(250, remaining * 1000))
 
+    def has_complete_catalog(
+        catalog: list[Attachment],
+        catalog_exact: list[Attachment] | None,
+        catalog_kinds: tuple[str, ...],
+        *,
+        from_permalink: bool,
+    ) -> bool:
+        if catalog_exact is not None:
+            return bool(catalog_exact) and len(catalog_exact) >= expected
+        return (
+            from_permalink
+            and bool(catalog)
+            and len(catalog) >= expected
+            and {item.kind for item in catalog} == set(catalog_kinds)
+            and [item.index for item in catalog] == list(range(len(catalog)))
+        )
+
     progress.update("Running", f"Downloading attachments from {post}")
     button = scan_button(page, target, post_id) if on_scan_page else None
     if button is None or not button.is_visible():
-        button, items, exact = open_post()
+        button, items, exact, kinds = open_post()
     else:
         items = discovered
+        kinds = target.kinds
         exact = resolved_attachments(button, post, args.timeout)
         if exact is None and (
             target.tile or not items or kind is not None or args.limit is not None
         ):
-            button, items, exact = open_post()
+            button, items, exact, kinds = open_post()
     if exact is not None:
         items = exact
+        kinds = tuple(dict.fromkeys(item.kind for item in exact))
     remember_size(len(items))
-    complete_catalog = bool(exact) and len(exact) >= expected
+    complete_catalog = has_complete_catalog(
+        items, exact, kinds, from_permalink=not on_scan_page
+    )
     remaining = None if args.limit is None else args.limit - progress.saved
     all_types_selected = kind is None or (
         exact is not None and all(item.kind == kind for item in exact)
@@ -862,9 +890,11 @@ def download_post(
             mark_complete({"photo", "video"})
             return
         if on_scan_page:
-            button, items, exact = open_post()
+            button, items, exact, kinds = open_post()
             remember_size(len(items))
-            complete_catalog = bool(exact) and len(exact) >= expected
+            complete_catalog = has_complete_catalog(
+                items, exact, kinds, from_permalink=True
+            )
             if not result.total and kind is None and items:
                 result = attempt(button)
                 if result is None:
