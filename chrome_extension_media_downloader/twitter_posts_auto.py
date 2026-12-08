@@ -223,6 +223,7 @@ class RunProgress:
     results: list[str] = field(default_factory=list)
     scope: str = ""
     unfinished: set[tuple[str, str | None]] = field(default_factory=set)
+    total_posts: int | None = None
 
     def counts(self) -> str:
         return (
@@ -233,9 +234,14 @@ class RunProgress:
     def update(self, status: str, detail: str = "") -> None:
         if self.path is None:
             return
+        attempted = (
+            f"{self.attempted} of {self.total_posts}"
+            if self.total_posts is not None
+            else str(self.attempted)
+        )
         text = (
             f"Status: {status}\nTarget: {self.url}\n\n"
-            f"Media files saved: {self.saved}\nPosts attempted: {self.attempted}\n"
+            f"Media files saved: {self.saved}\nPosts attempted: {attempted}\n"
             f"Completed posts skipped: {self.skipped}\nFailures: {self.failures}\n"
         )
         if self.scope:
@@ -942,15 +948,24 @@ def download_post(
         progress.record(message)
         return
 
-    for item in selected:
+    total_selected = len(selected)
+    total_items = max(len(items), expected)
+    for position, item in enumerate(selected, 1):
         if is_saved(item):
             continue
         if args.limit is not None and progress.saved >= args.limit:
             break
-        logging.info("Opening %s attachment %s of %s", item.kind, item.index + 1, post)
-        progress.update(
-            "Running", f"Opening {item.kind} attachment {item.index + 1} of {post}"
-        )
+        if only is not None:
+            opening = f"Opening {item.kind} attachment {item.index + 1} of {total_items} in {post}"
+        elif total_selected != total_items or item.index + 1 != position:
+            opening = (
+                f"Opening {item.kind} {position} of {total_selected} "
+                f"(attachment {item.index + 1} of {total_items}) in {post}"
+            )
+        else:
+            opening = f"Opening {item.kind} attachment {position} of {total_selected} in {post}"
+        logging.info("%s", opening)
+        progress.update("Running", opening)
         try:
             use_detail_tab()
             open_target(page, item.url, args.timeout, args.login_timeout)
@@ -1056,7 +1071,12 @@ def download_posts(
         if new_post:
             attempted_posts.add(post_id)
             progress.attempted += 1
-        logging.info("Post %s: %s", progress.attempted, post)
+        post_label = (
+            f"Post {progress.attempted} of {progress.total_posts}"
+            if progress.total_posts is not None
+            else f"Post {progress.attempted}"
+        )
+        logging.info("%s: %s", post_label, post)
         if checkpoint:
             progress.unfinished.add((post_id, target.kind))
             if post_id not in checkpoint.media:
@@ -1224,12 +1244,46 @@ def run(
                     inventories[scope].remember([item.url])
                     yield item
 
-            queue = profile_scan.sequence(
+            queue: Iterator[PostTarget] = profile_scan.sequence(
                 discovered(),
                 args.scan_mode,
                 lambda: timeline.goto("about:blank"),
                 pause_requested,
             )
+            if args.scan_mode == "full-first":
+                collected = list(queue)
+                if not pause_requested():
+                    discovered_posts = {
+                        item.url.rsplit("/", 1)[1] for item in collected
+                    }
+                    pending_posts = {
+                        item.url.rsplit("/", 1)[1]
+                        for item in collected
+                        if not checkpoint.is_complete(
+                            item.url.rsplit("/", 1)[1], item.kind
+                        )
+                    }
+                    planned = (
+                        min(len(pending_posts), args.max_posts)
+                        if args.max_posts is not None
+                        else len(pending_posts)
+                    )
+                    progress.total_posts = planned
+                    already_done = len(discovered_posts) - len(pending_posts)
+                    if already_done:
+                        logging.info(
+                            "Collected %s post(s): %s to download, %s already completed.",
+                            len(discovered_posts),
+                            planned,
+                            already_done,
+                        )
+                    else:
+                        logging.info(
+                            "Collected %s post(s) (%s to download).",
+                            len(discovered_posts),
+                            planned,
+                        )
+                queue = iter(collected)
             return download_posts(
                 timeline,
                 queue,

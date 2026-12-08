@@ -889,3 +889,132 @@ def test_x_resolved_attachments_targets_button_parent() -> None:
     script = button.evaluate.call_args.args[0]
     assert "button.parentElement || button" in script
     assert "target.dispatchEvent" in script
+
+
+def test_x_logs_attachment_and_full_scan_post_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    worker = twitter_posts_auto
+    profile = "https://x.com/demo"
+    post_one = f"{profile}/status/101"
+    post_two = f"{profile}/status/102"
+    post_three = f"{profile}/status/103"
+    rows_by_url = {
+        post_two: [
+            [
+                "102",
+                [f"{post_two}/photo/1", f"{post_two}/photo/2", f"{post_two}/photo/3"],
+                None,
+                f"{post_two}/photo/1",
+                ["photo"],
+            ]
+        ],
+        post_three: [
+            [
+                "103",
+                [
+                    f"{post_three}/photo/1",
+                    f"{post_three}/video/2",
+                    f"{post_three}/photo/3",
+                ],
+                None,
+                f"{post_three}/photo/1",
+                ["photo", "video"],
+            ]
+        ],
+    }
+
+    listing = MagicMock(url="about:blank")
+    listing.is_closed.return_value = False
+    existing = MagicMock()
+    context = MagicMock(pages=[existing])
+    context.new_page.return_value = listing
+    playwright = MagicMock()
+    chromium = playwright.return_value.__enter__.return_value.chromium
+    chromium.connect_over_cdp.return_value.contexts = [context]
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.sync_api",
+        SimpleNamespace(sync_playwright=playwright, Error=RuntimeError),
+    )
+    monkeypatch.setattr(
+        worker.media_downloader, "ensure_chrome", lambda *args: ("local", None)
+    )
+    monkeypatch.setattr(
+        worker.media_downloader, "restore_default_download_behavior", MagicMock()
+    )
+    monkeypatch.setattr(
+        worker,
+        "verify_media_downloader_extension",
+        MagicMock(return_value=(True, "Ready")),
+    )
+    (tmp_path / "manifest.json").write_text("{}")
+
+    # Pre-seed post 101 as already completed so totals reflect 3 found / 2 to download.
+    worker.Checkpoint(
+        worker.checkpoint_path("demo", tmp_path), {}, {"101": None}
+    ).save()
+
+    targets = [
+        worker.PostTarget(url, (f"{url}/photo/1",), kind="photo", tile=f"{url}/photo/1")
+        for url in (post_one, post_two, post_three)
+    ]
+    monkeypatch.setattr(worker, "profile_posts", lambda *args: iter(targets))
+
+    article = MagicMock()
+    article.locator.return_value.first.is_visible.return_value = True
+    article.evaluate_all.side_effect = lambda *_args: rows_by_url[listing.url]
+    monkeypatch.setattr(
+        worker,
+        "open_target",
+        lambda _page, url, *_args: setattr(listing, "url", url),
+    )
+    monkeypatch.setattr(worker, "post_article", MagicMock(return_value=article))
+    monkeypatch.setattr(worker, "resolved_attachments", MagicMock(return_value=None))
+    monkeypatch.setattr(
+        worker,
+        "click_download",
+        MagicMock(return_value=worker.DownloadResult(1, 1, "Saved file.")),
+    )
+    summary_path = tmp_path / "summary.txt"
+    progress = worker.RunProgress(profile, summary_path)
+    args = Namespace(
+        url=profile,
+        state_dir=tmp_path,
+        extension_dir=tmp_path,
+        reload_chrome_extension=False,
+        chrome_bin="chrome",
+        profile_dir=tmp_path,
+        cdp_port=1,
+        setup_only=False,
+        fresh=False,
+        scan_mode="full-first",
+        scan_source="media",
+        media_type="photos",
+        include_reposts=False,
+        pacing=worker.DownloadPacing(5, 0, 0, 0, 0),
+        timeout=5,
+        login_timeout=5,
+        max_posts=None,
+        limit=None,
+        webhook_url=None,
+    )
+
+    with caplog.at_level("INFO"):
+        assert worker.run(args, lambda: False, progress) == 0
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Collected 3 post(s): 2 to download, 1 already completed." in messages
+    assert f"Post 1 of 2: {post_two}" in messages
+    assert f"Post 2 of 2: {post_three}" in messages
+    assert f"Opening photo attachment 1 of 3 in {post_two}" in messages
+    assert f"Opening photo attachment 2 of 3 in {post_two}" in messages
+    assert f"Opening photo attachment 3 of 3 in {post_two}" in messages
+    assert f"Opening photo 1 of 2 (attachment 1 of 3) in {post_three}" in messages
+    assert f"Opening photo 2 of 2 (attachment 3 of 3) in {post_three}" in messages
+    summary_text = summary_path.read_text(encoding="utf-8")
+    assert "Posts attempted: 2 of 2\n" in summary_text
+    assert "Completed posts skipped: 1\n" in summary_text
