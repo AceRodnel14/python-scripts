@@ -154,14 +154,38 @@ class ToastState:
 GridTile = profile_scan.GridTile
 
 
+def extract_saved_target(url: str) -> tuple[str, str] | None:
+    """Return (username, collection_key) for an Instagram /<user>/saved/<collection>/ URL."""
+    if not url:
+        return None
+    parsed = urllib.parse.urlsplit(url.strip())
+    host = parsed.netloc.lower()
+    if "instagram.com" not in host or LOGIN_RE.search(parsed.path):
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if (
+        len(parts) >= 3
+        and parts[0].lower() not in RESERVED_PATHS
+        and parts[1].lower() == "saved"
+    ):
+        return parts[0], "/".join(parts[2:])
+    return None
+
+
 def normalize_profile_url(url: str) -> str:
-    """Normalize an Instagram profile URL to https://www.instagram.com/<user>/."""
+    """Normalize an Instagram profile or saved-collection URL."""
     parsed = urllib.parse.urlsplit(url.strip())
     scheme = (parsed.scheme or "https").lower()
     netloc = parsed.netloc.lower()
     parts = [p for p in parsed.path.split("/") if p]
     if not parts:
         return f"{scheme}://{netloc}/"
+    if (
+        len(parts) >= 3
+        and parts[0].lower() not in RESERVED_PATHS
+        and parts[1].lower() == "saved"
+    ):
+        return f"{scheme}://{netloc}/{'/'.join(parts)}/"
     return f"{scheme}://{netloc}/{parts[0]}/"
 
 
@@ -178,6 +202,17 @@ def extract_profile_username(url: str) -> str | None:
     parts = [p for p in parsed.path.split("/") if p]
     if len(parts) == 1 and parts[0].lower() not in RESERVED_PATHS:
         return parts[0]
+    return None
+
+
+def extract_target_info(url: str) -> tuple[str, str | None] | None:
+    """Return (username, saved_key_or_None) for a profile or saved-collection URL."""
+    saved = extract_saved_target(url)
+    if saved is not None:
+        return saved
+    username = extract_profile_username(url)
+    if username is not None:
+        return username, None
     return None
 
 
@@ -287,9 +322,14 @@ def parse_toast_counts(
     return 0, progress_expected or 0
 
 
-def checkpoint_path_for(state_dir: Path, username: str) -> Path:
-    """Return the per-profile JSON checkpoint path for posts."""
+def checkpoint_path_for(
+    state_dir: Path, username: str, saved_key: str | None = None
+) -> Path:
+    """Return the per-profile (or per-saved-collection) JSON checkpoint path."""
     safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", username.lower())
+    if saved_key:
+        safe_saved = re.sub(r"[^a-zA-Z0-9._-]", "_", saved_key.lower())
+        return state_dir / f"saved_{safe_user}_{safe_saved}.json"
     return state_dir / f"posts_{safe_user}.json"
 
 
@@ -388,10 +428,16 @@ def write_posts_summary(
     resumed_history: list[dict[str, Any]] | None = None,
     new_posts_count: int = 0,
     elapsed_seconds: int | None = None,
+    batch_unit: str = "row",
 ) -> None:
     """Atomically write the plain-text profile posts summary file."""
     summary_file.parent.mkdir(parents=True, exist_ok=True)
     match_label = "MATCH" if total_saved_media == total_expected_media else "MISMATCH"
+    is_batch = batch_unit == "batch"
+    unit_plural = "batches" if is_batch else "rows"
+    completed_label = "Batches completed" if is_batch else "Rows completed"
+    item_prefix = "Batch" if is_batch else "Row"
+    slot_prefix = "Post" if is_batch else "Col"
     lines = [
         f"Status: {status}",
         f"Profile: @{username} ({profile_url})",
@@ -410,7 +456,7 @@ def write_posts_summary(
         lines.append(resume_note)
     lines.extend(
         [
-            f"Rows completed: {rows_completed}",
+            f"{completed_label}: {rows_completed}",
             f"Total posts downloaded: {saved_posts}",
             f"Total media expected: {total_expected_media}",
             f"Total media downloaded: {total_saved_media} ({match_label})",
@@ -435,7 +481,7 @@ def write_posts_summary(
             flag = " [MISMATCH]" if rec["mismatch"] else ""
             detail = f" — {rec['detail']}" if rec["detail"] else ""
             lines.append(
-                f"- Row {rec['row']}, Col {rec['col']}: {rec['url']} [{rec['status']}]{tag} "
+                f"- {item_prefix} {rec['row']}, {slot_prefix} {rec['col']}: {rec['url']} [{rec['status']}]{tag} "
                 f"media: {rec['saved']}/{rec['expected']}{flag}{detail}"
             )
     status_line = f"  Status: {status}"
@@ -450,7 +496,7 @@ def write_posts_summary(
                 f"  Downloaded: {pluralize(saved_posts, 'post')}, "
                 f"{pluralize(total_saved_media, 'media file')} "
                 f"(expected {total_expected_media} — {match_label}) "
-                f"across {pluralize(rows_completed, 'row')}"
+                f"across {pluralize(rows_completed, batch_unit, unit_plural)}"
             ),
             (
                 f"  Issues: {pluralize(warnings_count, 'warning')}, "
@@ -531,7 +577,13 @@ def resolve_cdp_port(cli_port: int | None) -> int:
     return port
 
 
-def send_discord(webhook_url: str | None, message: str, dry_run: bool = False) -> bool:
+def send_discord(
+    webhook_url: str | None,
+    message: str,
+    dry_run: bool = False,
+    *,
+    user_agent: str = "ig-posts-auto/1.0",
+) -> bool:
     """Post a message to a Discord webhook. Returns True on success."""
     if dry_run:
         log.info("[dry-run] Would notify Discord: %s", message)
@@ -539,13 +591,14 @@ def send_discord(webhook_url: str | None, message: str, dry_run: bool = False) -
     if not webhook_url or not webhook_url.strip():
         log.info("Discord webhook not configured; skipping notification.")
         return False
-    payload = json.dumps({"content": message}).encode("utf-8")
+    content = message if len(message) <= 2000 else message[:1997] + "..."
+    payload = json.dumps({"content": content}).encode("utf-8")
     req = urllib.request.Request(
-        webhook_url,
+        webhook_url.strip(),
         data=payload,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "ig-posts-auto/1.0",
+            "User-Agent": user_agent,
         },
         method="POST",
     )
@@ -889,13 +942,19 @@ def run_automation(args: argparse.Namespace) -> int:
     def notify(msg: str) -> None:
         send_discord(webhook_url, msg, dry_run=args.dry_run)
 
+    batch_size = getattr(args, "batch_size", None)
     try:
+        if batch_size is not None and batch_size < 1:
+            raise ValueError(f"--batch-size must be >= 1 (got {batch_size}).")
         choose_row_delay_minutes(args.delay_min, args.delay_max)
         choose_item_delay_seconds(args.item_delay_min, args.item_delay_max)
         cdp_port = resolve_cdp_port(args.cdp_port)
     except ValueError as err:
         log.error("%s", err)
         return 2
+    batch_unit = "batch" if batch_size is not None else "row"
+    batch_label = "Batch" if batch_size is not None else "Row"
+    slot_label = "Post" if batch_size is not None else "Col"
 
     env_url = os.environ.get("IG_URL", "").strip() or os.environ.get("URL", "").strip()
     raw_url = (args.url or env_url).strip()
@@ -904,12 +963,17 @@ def run_automation(args: argparse.Namespace) -> int:
         log.error(msg)
         return 2
 
-    username = extract_profile_username(raw_url)
-    if not username:
-        msg = f"Unsupported profile URL {raw_url!r}; expected https://www.instagram.com/<username>/"
+    target_info = extract_target_info(raw_url)
+    if not target_info:
+        msg = (
+            f"Unsupported profile or saved URL {raw_url!r}; expected "
+            "https://www.instagram.com/<username>/ or "
+            "https://www.instagram.com/<username>/saved/<collection>/"
+        )
         log.error(msg)
         notify(f"❌ {msg}")
         return 2
+    username, saved_key = target_info
     profile_url = normalize_profile_url(raw_url)
 
     env_profile = (
@@ -946,7 +1010,7 @@ def run_automation(args: argparse.Namespace) -> int:
         prev_term_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
 
     started_at = time.monotonic()
-    cp_path = checkpoint_path_for(args.state_dir, username)
+    cp_path = checkpoint_path_for(args.state_dir, username, saved_key=saved_key)
     completed_codes: set[str] = set()
     resumed_codes: set[str] = set()
     prev_failed_codes: set[str] = set()
@@ -984,7 +1048,7 @@ def run_automation(args: argparse.Namespace) -> int:
             cp_path,
             {
                 "version": 2,
-                "kind": "posts",
+                "kind": "saved" if saved_key else "posts",
                 "username": username,
                 "url": profile_url,
                 "status": status,
@@ -1026,6 +1090,7 @@ def run_automation(args: argparse.Namespace) -> int:
             resumed_history=resumed_history,
             new_posts_count=new_posts_count,
             elapsed_seconds=int(time.monotonic() - started_at),
+            batch_unit=batch_unit,
         )
 
     resources = ExitStack()
@@ -1184,8 +1249,11 @@ def run_automation(args: argparse.Namespace) -> int:
                 if (
                     full_scan
                     and not page.get_by_text(
-                        re.compile(r"no (?:posts|reels)(?: yet)?", re.IGNORECASE),
-                        exact=True,
+                        re.compile(
+                            r"no (?:posts|reels|saved posts|items)(?: yet)?|save photos and videos",
+                            re.IGNORECASE,
+                        ),
+                        exact=False,
                     ).first.is_visible()
                 ):
                     raise RuntimeError(
@@ -1226,23 +1294,30 @@ def run_automation(args: argparse.Namespace) -> int:
             )
             if full_scan:
                 flush_summary("running", note="Collecting links before downloading.")
-            for current_row, visible_codes_in_order in profile_scan.sequence(
+            sequenced = profile_scan.sequence(
                 rows, args.scan_mode, lambda: page.goto("about:blank"), paused
+            )
+            for current_row, visible_codes_in_order in profile_scan.rebatch_rows(
+                sequenced, batch_size, paused
             ):
                 if rows_completed > starting_rows:
                     delay_min = choose_row_delay_minutes(args.delay_min, args.delay_max)
                     if args.dry_run:
                         log.info(
-                            "[dry-run] Would sleep %d minute(s) after row %d before row %d.",
+                            "[dry-run] Would sleep %d minute(s) after %s %d before %s %d.",
                             delay_min,
+                            batch_unit,
                             rows_completed,
+                            batch_unit,
                             rows_completed + 1,
                         )
                     elif delay_min > 0:
                         log.info(
-                            "Row %d complete. Sleeping %d minute(s) before row %d...",
+                            "%s %d complete. Sleeping %d minute(s) before %s %d...",
+                            batch_label,
                             rows_completed,
                             delay_min,
+                            batch_unit,
                             rows_completed + 1,
                         )
                         paused_during_sleep = sleep_interruptible(
@@ -1251,13 +1326,13 @@ def run_automation(args: argparse.Namespace) -> int:
                         )
                         if paused_during_sleep:
                             pause_note = (
-                                f"Paused after row {rows_completed} "
+                                f"Paused after {batch_unit} {rows_completed} "
                                 f"({len(completed_codes)} completed post(s) saved to checkpoint)."
                             )
                             persist_checkpoint("paused")
                             flush_summary("paused", note=pause_note)
                             msg = (
-                                f"⏸️ Paused profile posts for @{username} ({profile_url}) after row {rows_completed} — "
+                                f"⏸️ Paused profile posts for @{username} ({profile_url}) after {batch_unit} {rows_completed} — "
                                 f"{saved_posts} post(s), {total_saved_media} media downloaded so far. "
                                 "Re-run with the same URL to resume."
                             )
@@ -1267,7 +1342,8 @@ def run_automation(args: argparse.Namespace) -> int:
 
                 row_num = rows_completed + 1
                 log.info(
-                    "Row %d: %d post(s) (%s)",
+                    "%s %d: %d post(s) (%s)",
+                    batch_label,
                     row_num,
                     len(current_row),
                     ", ".join(t.code for t in current_row),
@@ -1284,8 +1360,10 @@ def run_automation(args: argparse.Namespace) -> int:
                     )
                     tag_prefix = f"[{tile_tag}] " if tile_tag else ""
                     log.info(
-                        "Row %d, Col %d/%d: %s%s",
+                        "%s %d, %s %d/%d: %s%s",
+                        batch_label,
                         row_num,
+                        slot_label,
                         col_idx,
                         len(current_row),
                         tag_prefix,
@@ -1471,13 +1549,13 @@ def run_automation(args: argparse.Namespace) -> int:
 
                 if pause_state["requested"]:
                     pause_note = (
-                        f"Paused after row {rows_completed} "
+                        f"Paused after {batch_unit} {rows_completed} "
                         f"({len(completed_codes)} completed post(s) saved to checkpoint)."
                     )
                     persist_checkpoint("paused")
                     flush_summary("paused", note=pause_note)
                     msg = (
-                        f"⏸️ Paused profile posts for @{username} ({profile_url}) after row {rows_completed} — "
+                        f"⏸️ Paused profile posts for @{username} ({profile_url}) after {batch_unit} {rows_completed} — "
                         f"{saved_posts} post(s), {total_saved_media} media downloaded so far. "
                         "Re-run with the same URL to resume."
                     )
@@ -1506,19 +1584,20 @@ def run_automation(args: argparse.Namespace) -> int:
             persist_checkpoint(status)
 
             elapsed = int(time.monotonic() - started_at)
+            unit_label = "batch(es)" if batch_unit == "batch" else "row(s)"
             if status == "paused":
-                summary = f"Paused @{username} after {rows_completed} row(s)."
+                summary = f"Paused @{username} after {rows_completed} {unit_label}."
             elif failed_codes:
                 summary = (
                     f"⚠️ Profile posts finished with unfinished downloads for @{username} ({profile_url}) — "
                     f"{saved_posts} post(s), {total_saved_media} media downloaded "
-                    f"(expected {total_expected_media}) across {rows_completed} row(s) in {elapsed}s."
+                    f"(expected {total_expected_media}) across {rows_completed} {unit_label} in {elapsed}s."
                 )
             else:
                 summary = (
                     f"✅ All profile posts downloaded for @{username} ({profile_url}) — "
                     f"{saved_posts} post(s), {total_saved_media} media downloaded "
-                    f"across {rows_completed} row(s) in {elapsed}s."
+                    f"across {rows_completed} {unit_label} in {elapsed}s."
                 )
             if warnings:
                 summary += f" Warnings: {len(warnings)}."
@@ -1589,6 +1668,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--webhook-url",
         default=None,
         help="Discord webhook URL (overrides IG_DISCORD_WEBHOOK_URL in .env; leave empty to disable).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Optional number of posts per batch (default: one visual grid row).",
     )
     parser.add_argument(
         "--delay-min",

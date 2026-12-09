@@ -1043,3 +1043,337 @@ def test_scripts_have_sigterm_and_finally_summary_safeguards(module: Any) -> Non
     src = inspect.getsource(module.run_automation)
     assert "Terminated by signal (SIGTERM)." in src
     assert 'if not summary_state["finalized"]:' in src
+
+
+def test_ig_auto_pacing_controls_validate_and_pass_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from textual.widgets import Collapsible
+
+    monkeypatch.delenv("IG_URL", raising=False)
+    monkeypatch.delenv("URL", raising=False)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("URL=\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        app = ig_auto.IgAutoApp(
+            initial_url="https://www.instagram.com/demo_user/",
+            env_file=empty_env,
+        )
+        async with app.run_test(size=(100, 44)) as pilot:
+            pacing = app.query_one("#pacing", Collapsible)
+            assert pacing.collapsed
+            assert not pacing.has_class("hidden")
+            assert app.query_one("#batch-size", Input).value == ""
+            assert app.query_one("#item-delay-min", Input).value == "5"
+            assert app.query_one("#item-delay-max", Input).value == "30"
+            assert app.query_one("#delay-min", Input).value == "5"
+            assert app.query_one("#delay-max", Input).value == "10"
+
+            # Invalid item delay range disables Start.
+            app.query_one("#item-delay-max", Input).value = "2"
+            await pilot.pause()
+            assert app.query_one("#start-btn", Button).disabled
+            assert not app.query_one("#pacing-error").has_class("hidden")
+
+            # Valid custom pacing re-enables Start.
+            app.query_one("#batch-size", Input).value = "5"
+            app.query_one("#item-delay-min", Input).value = "1"
+            app.query_one("#delay-min", Input).value = "2"
+            app.query_one("#delay-max", Input).value = "4"
+            await pilot.pause()
+            assert not app.query_one("#start-btn", Button).disabled
+            assert app.query_one("#pacing-error").has_class("hidden")
+            parsed = app._read_pacing()
+            assert parsed == ig_auto.DownloadPacing(
+                batch_size=5,
+                item_delay_min=1,
+                item_delay_max=2,
+                delay_min=2,
+                delay_max=4,
+            )
+
+            # Switching to home/stories hides Download pacing.
+            app.query_one("#url-input", Input).value = ""
+            await pilot.pause()
+            assert pacing.has_class("hidden")
+            assert not app.query_one("#start-btn", Button).disabled
+
+    asyncio.run(scenario())
+
+    custom = ig_auto.DownloadPacing(
+        batch_size=5, item_delay_min=1, item_delay_max=2, delay_min=2, delay_max=4
+    )
+    cmd_posts = ig_auto.build_child_command(
+        ig_auto.ACTIONS["posts"],
+        url="https://www.instagram.com/demo_user/",
+        env_file=empty_env,
+        verbose=True,
+        dry_run=False,
+        pacing=custom,
+    )
+    assert "--batch-size" in cmd_posts
+    assert cmd_posts[cmd_posts.index("--batch-size") + 1] == "5"
+    assert cmd_posts[cmd_posts.index("--item-delay-min") + 1] == "1"
+    assert cmd_posts[cmd_posts.index("--item-delay-max") + 1] == "2"
+    assert cmd_posts[cmd_posts.index("--delay-min") + 1] == "2"
+    assert cmd_posts[cmd_posts.index("--delay-max") + 1] == "4"
+
+    cmd_stories = ig_auto.build_child_command(
+        ig_auto.ACTIONS["stories"],
+        url="https://www.instagram.com/",
+        env_file=empty_env,
+        verbose=False,
+        dry_run=False,
+        pacing=custom,
+    )
+    assert "--batch-size" not in cmd_stories
+    assert "--delay-min" not in cmd_stories
+
+
+def test_ig_auto_live_tail_stays_at_bottom_across_rapid_wrapped_polls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("IG_URL", raising=False)
+    monkeypatch.delenv("URL", raising=False)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("URL=\n", encoding="utf-8")
+    monkeypatch.setattr(ig_auto, "SCRIPT_DIR", tmp_path)
+
+    log_file = tmp_path / ig_auto.ACTIONS["posts"].log_name
+    summary_file = tmp_path / ig_auto.ACTIONS["posts"].summary_name
+
+    async def scenario() -> None:
+        app = ig_auto.IgAutoApp(initial_url="", env_file=empty_env)
+        async with app.run_test(size=(80, 16)) as pilot:
+            app.query_one("#setup-view").add_class("hidden")
+            app.query_one("#run-view").remove_class("hidden")
+            app.active_action = ig_auto.ACTIONS["posts"]
+            app.active_verbose = True
+            app._pre_run_log_mtime = 0.0
+            app._pre_run_summary_mtime = 0.0
+            app.log_offset = 0
+            app.last_summary_text = ""
+
+            summary_lines: list[str] = []
+            for batch in range(6):
+                with log_file.open("a", encoding="utf-8") as fh:
+                    fh.writelines(
+                        f"12:00:0{batch} INFO Saved https://www.instagram.com/p/CODE{batch}{i}/ "
+                        + ("x" * 60)
+                        + "\n"
+                        for i in range(6)
+                    )
+                summary_lines.extend(
+                    f"- Batch {batch + 1}, Post {i + 1}: https://www.instagram.com/p/CODE{batch}{i}/ media: 2/2"
+                    for i in range(6)
+                )
+                summary_file.write_text(
+                    "\n".join(summary_lines)
+                    + "\n\nSummary:\n  Status: running (elapsed: 5s)\n",
+                    encoding="utf-8",
+                )
+                app._poll_run()
+
+            await pilot.pause()
+            await pilot.pause()
+            await pilot.pause()
+
+            log_stream = app.query_one("#log-stream", RichLog)
+            summary_scroll = app.query_one("#summary-scroll", VerticalScroll)
+            assert log_stream.max_scroll_y > 0 and summary_scroll.max_scroll_y > 0
+            assert log_stream.scroll_y == log_stream.max_scroll_y
+            assert summary_scroll.scroll_y == summary_scroll.max_scroll_y
+
+    asyncio.run(scenario())
+
+
+def test_ig_posts_and_reels_summary_support_batch_unit(tmp_path: Path) -> None:
+    posts_summary = tmp_path / "posts_batch_summary.txt"
+    ig_posts_auto.write_posts_summary(
+        posts_summary,
+        status="completed",
+        username="demo",
+        profile_url="https://www.instagram.com/demo/",
+        rows_completed=2,
+        saved_posts=6,
+        total_saved_media=6,
+        total_expected_media=6,
+        warnings_count=0,
+        errors_count=0,
+        mismatches_count=0,
+        records=[
+            {
+                "row": 1,
+                "col": 1,
+                "url": "https://www.instagram.com/p/A/",
+                "status": "ok",
+                "saved": 1,
+                "expected": 1,
+                "mismatch": False,
+                "detail": "",
+            }
+        ],
+        batch_unit="batch",
+    )
+    posts_text = posts_summary.read_text(encoding="utf-8")
+    assert "Batches completed: 2" in posts_text
+    assert "- Batch 1, Post 1: https://www.instagram.com/p/A/" in posts_text
+    assert "across 2 batches" in posts_text
+
+    reels_summary = tmp_path / "reels_batch_summary.txt"
+    ig_reels_auto.write_reels_summary(
+        reels_summary,
+        status="completed",
+        username="demo",
+        reels_url="https://www.instagram.com/demo/reels/",
+        rows_completed=1,
+        saved_reels=5,
+        total_saved_media=5,
+        total_expected_media=5,
+        warnings_count=0,
+        errors_count=0,
+        mismatches_count=0,
+        records=[
+            {
+                "row": 1,
+                "col": 1,
+                "url": "https://www.instagram.com/reel/R1/",
+                "status": "ok",
+                "saved": 1,
+                "expected": 1,
+                "mismatch": False,
+                "detail": "",
+            }
+        ],
+        batch_unit="batch",
+    )
+    reels_text = reels_summary.read_text(encoding="utf-8")
+    assert "Batches completed: 1" in reels_text
+    assert "- Batch 1, Reel 1: https://www.instagram.com/reel/R1/" in reels_text
+    assert "across 1 batch" in reels_text
+
+
+def test_send_discord_strips_webhook_and_truncates_long_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    captured: dict[str, Any] = {}
+
+    class FakeResp:
+        status = 204
+
+        def __enter__(self) -> "FakeResp":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def fake_urlopen(req: Any, timeout: float = 0.0) -> FakeResp:
+        captured["url"] = req.full_url
+        captured["user_agent"] = req.get_header("User-agent")
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return FakeResp()
+
+    monkeypatch.setattr(ig_posts_auto.urllib.request, "urlopen", fake_urlopen)
+    long_msg = "x" * 2500
+    ok = ig_posts_auto.send_discord(
+        "  https://discord.example/hook  ",
+        long_msg,
+        user_agent="twitter-posts-auto/1.0",
+    )
+    assert ok is True
+    assert captured["url"] == "https://discord.example/hook"
+    assert captured["user_agent"] == "twitter-posts-auto/1.0"
+    assert len(captured["body"]["content"]) == 2000
+    assert captured["body"]["content"].endswith("...")
+
+
+def test_ig_saved_collection_url_detection_normalization_and_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    all_posts_url = "https://www.instagram.com/demo_user/saved/all-posts/"
+    named_url = "https://www.instagram.com/demo_user/saved/my-list/123456789/"
+
+    # ig_posts_auto parsing & normalization
+    assert ig_posts_auto.extract_saved_target(all_posts_url) == (
+        "demo_user",
+        "all-posts",
+    )
+    assert ig_posts_auto.extract_saved_target(named_url) == (
+        "demo_user",
+        "my-list/123456789",
+    )
+    assert ig_posts_auto.extract_target_info(all_posts_url) == (
+        "demo_user",
+        "all-posts",
+    )
+    assert ig_posts_auto.extract_target_info(
+        "https://www.instagram.com/demo_user/"
+    ) == (
+        "demo_user",
+        None,
+    )
+    assert ig_posts_auto.normalize_profile_url(all_posts_url) == all_posts_url
+    assert ig_posts_auto.normalize_profile_url(named_url) == named_url
+
+    # Per-collection checkpoints do not collide with profile posts or each other.
+    cp_profile = ig_posts_auto.checkpoint_path_for(tmp_path, "demo_user")
+    cp_all = ig_posts_auto.checkpoint_path_for(
+        tmp_path, "demo_user", saved_key="all-posts"
+    )
+    cp_named = ig_posts_auto.checkpoint_path_for(
+        tmp_path, "demo_user", saved_key="my-list/123456789"
+    )
+    assert cp_profile.name == "posts_demo_user.json"
+    assert cp_all.name == "saved_demo_user_all-posts.json"
+    assert cp_named.name == "saved_demo_user_my-list_123456789.json"
+
+    # ig_auto URL detection & checkpoint banner
+    det_all = ig_auto.detect_url_actions(all_posts_url)
+    assert det_all.kind == "saved"
+    assert det_all.candidates == ("posts",)
+    det_named = ig_auto.detect_url_actions(named_url)
+    assert det_named.kind == "saved"
+    assert det_named.candidates == ("posts",)
+
+    ig_posts_auto.save_checkpoint(
+        cp_named,
+        {
+            "version": 2,
+            "kind": "saved",
+            "username": "demo_user",
+            "url": named_url,
+            "status": "paused",
+            "completed_codes": ["A1", "B2"],
+            "failed_codes": [],
+        },
+    )
+    loaded = ig_auto.inspect_checkpoint("posts", named_url, state_dir=tmp_path)
+    assert loaded is not None
+    assert loaded["completed_codes"] == ["A1", "B2"]
+    assert (
+        ig_auto.inspect_checkpoint("posts", all_posts_url, state_dir=tmp_path) is None
+    )
+
+    monkeypatch.delenv("IG_URL", raising=False)
+    monkeypatch.delenv("URL", raising=False)
+    empty_env = tmp_path / ".env"
+    empty_env.write_text("URL=\n", encoding="utf-8")
+
+    async def scenario() -> None:
+        app = ig_auto.IgAutoApp(
+            initial_url=named_url, env_file=empty_env, state_dir=tmp_path
+        )
+        async with app.run_test(size=(100, 44)) as pilot:
+            await pilot.pause()
+            assert app.selected_action_key == "posts"
+            assert app.query_one("#action-group").has_class("hidden")
+            assert not app.query_one("#pacing").has_class("hidden")
+            assert not app.query_one("#scan-mode").has_class("hidden")
+            assert not app.query_one("#checkpoint-info").has_class("hidden")
+            assert not app.query_one("#fresh-cb").has_class("hidden")
+            assert not app.query_one("#start-btn", Button).disabled
+
+    asyncio.run(scenario())

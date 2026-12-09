@@ -19,7 +19,6 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import urlsplit
@@ -44,13 +43,59 @@ else:
 if TYPE_CHECKING:
     from playwright.sync_api import Locator, Page
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_LOG_FILE = SCRIPT_DIR / "twitter_posts_auto.log"
+DEFAULT_SUMMARY_FILE = SCRIPT_DIR / "twitter_posts_auto_summary.txt"
 DEFAULT_PORT = 9223
 DEFAULT_PROFILE = Path.home() / ".mediadownloader-x-chrome-profile"
 DEFAULT_EXTENSION = Path.home() / "chrome-extensions/media-downloader"
+browser_log = logging.getLogger("twitter_posts_auto.browser")
+
+
+def configure_logging(
+    log_file: Path,
+    *,
+    verbose: bool = False,
+    console: bool = True,
+    append: bool = False,
+) -> None:
+    """Configure terminal + session log file matching the IG automation scripts."""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
+
+    file_handler = logging.FileHandler(
+        log_file, mode="a" if append else "w", encoding="utf-8"
+    )
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(formatter)
+
+    stream_handler: logging.Handler | None = None
+    if console:
+        stream_handler = logging.StreamHandler()
+        stream_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
+        stream_handler.setFormatter(formatter)
+
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.setLevel(logging.DEBUG)
+    root.addHandler(file_handler)
+    if stream_handler is not None:
+        root.addHandler(stream_handler)
+
+    browser_log.handlers.clear()
+    browser_log.setLevel(logging.DEBUG)
+    browser_log.propagate = False
+    browser_log.addHandler(file_handler)
+    if stream_handler is not None and verbose:
+        browser_log.addHandler(stream_handler)
+
+
 X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
 ORIGIN = "https://x.com"
 HANDLE = r"[a-zA-Z0-9_]{1,15}"
 PROFILE_PATH = re.compile(rf"/({HANDLE})(?:/media)?/?")
+HISTORY_PATH = re.compile(r"/i/history/?", re.IGNORECASE)
+HISTORY_URL = f"{ORIGIN}/i/history"
 POST_PATH = re.compile(
     rf"/({HANDLE})/status/([0-9]+)(?:/(photo|video)/([1-9][0-9]*))?/?"
 )
@@ -130,6 +175,101 @@ TIMELINE_MEDIA = r"""(articles, mediaSelector) => articles.map(article => {
     return [id, media.map(link => link.href), repost ? (reposter?.href || '') : null, postLink.href, [...kinds]];
 })"""
 
+CONVERSATION_CELLS = r"""(mediaSelector) => {
+    const cells = [...document.querySelectorAll('main [data-testid="cellInnerDiv"]')];
+    const items = [];
+    const postId = link => link?.pathname.match(/\/status\/([0-9]+)(?:\/|$)/)?.[1] || null;
+    const postAuthor = link => link?.pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/status\/[0-9]+(?:\/|$)/)?.[1] || null;
+    const isStopSection = cell => {
+        if (cell.querySelector('article')) return false;
+        const text = (cell.innerText || '').trim();
+        return /^(?:discover more|more replies|relevant people|who to follow)$/i.test(text);
+    };
+    const avatarColumn = avatar => {
+        let col = avatar.parentElement;
+        for (let depth = 0; depth < 3 && col?.parentElement; depth++) {
+            const parentRect = col.parentElement.getBoundingClientRect();
+            if (parentRect.width > 0 && parentRect.width <= 80) {
+                col = col.parentElement;
+            } else {
+                break;
+            }
+        }
+        return col;
+    };
+    const hasConnector = (article, direction) => {
+        const avatar = article.querySelector('[data-testid="Tweet-User-Avatar"]');
+        if (!avatar) return false;
+        const col = avatarColumn(avatar);
+        if (!col) return false;
+        const avatarRect = avatar.getBoundingClientRect();
+        for (const el of col.querySelectorAll('div')) {
+            if (el === avatar || avatar.contains(el)) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width < 1 || rect.width > 4 || rect.height < 8) continue;
+            if (direction === 'below' && rect.top >= avatarRect.bottom - 4) return true;
+            if (direction === 'above' && rect.bottom <= avatarRect.top + 4) return true;
+        }
+        return false;
+    };
+
+    for (const cell of cells) {
+        if (isStopSection(cell)) {
+            items.push({ kind: 'stop' });
+            break;
+        }
+        const article = cell.querySelector('article');
+        if (!article) {
+            const rect = cell.getBoundingClientRect();
+            const text = (cell.innerText || '').trim();
+            if (text || rect.height > 1) {
+                items.push({ kind: 'separator' });
+            }
+            continue;
+        }
+        const promoted = article.closest('[data-testid="placementTracking"]') ||
+            article.querySelector('[data-testid="promotedIndicator"], [aria-label="Ad" i], [aria-label="Promoted" i]');
+        if (promoted) {
+            items.push({ kind: 'separator' });
+            continue;
+        }
+        const reply = article.querySelector('[data-engagement-action="reply"] a[href]');
+        const timestamp = article.querySelector('a[href*="/status/"]:has(time)');
+        const analytics = article.querySelector('a[href$="/analytics"]');
+        const canonical = [...article.querySelectorAll('a[href*="/status/"]')].find(
+            link => /^\/[^/]+\/status\/\d+\/?$/.test(link.pathname)
+        );
+        const id = (reply && new URL(reply.href).searchParams.get('in_reply_to')) ||
+            postId(timestamp) || postId(analytics) || postId(canonical);
+        const statusLink = [timestamp, canonical, analytics, ...article.querySelectorAll('a[href*="/status/"]')]
+            .find(link => link && postId(link) === id && postAuthor(link));
+        const author = postAuthor(statusLink);
+        const inPreview = node => node.closest('[data-testid="quoteTweet"], [data-testid="card.wrapper"]');
+        const media = [...article.querySelectorAll(mediaSelector)].filter(link =>
+            postId(link) === id && !inPreview(link)
+        );
+        const mainVideo = [...article.querySelectorAll('video, [data-testid="videoPlayer"]')]
+            .some(video => !inPreview(video));
+        const kinds = new Set(media.map(link => link.pathname.includes('/video/') ? 'video' : 'photo'));
+        if (mainVideo) kinds.add('video');
+        const isMain = article.matches('article[tabindex="-1"]') || Boolean(article.closest('[tabindex="-1"]'));
+        items.push({
+            kind: 'post',
+            id,
+            author,
+            isMain,
+            media: media.map(link => link.href),
+            kinds: [...kinds],
+            connectsBelow: hasConnector(article, 'below'),
+            connectsAbove: hasConnector(article, 'above'),
+        });
+    }
+    return items;
+}"""
+MAX_THREAD_ROOT_HOPS = 15
+MAX_THREAD_POSTS = 200
+THREAD_REPLY_SCROLLS = 2
+
 
 class SignInRequired(RuntimeError):
     """The browser is waiting for a manual X sign-in."""
@@ -146,6 +286,18 @@ class PostTarget:
     kind: str | None = None
     tile: str | None = None
     kinds: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ThreadCell:
+    kind: str  # "post" | "separator" | "stop"
+    post_id: str | None = None
+    author: str | None = None
+    is_main: bool = False
+    media: tuple[str, ...] = ()
+    kinds: tuple[str, ...] = ()
+    connects_below: bool = False
+    connects_above: bool = False
 
 
 PACING_ARGUMENTS = {
@@ -215,15 +367,21 @@ class RunProgress:
     url: str
     path: Path | None = None
     saved: int = 0
+    expected: int = 0
     attempted: int = 0
     skipped: int = 0
+    warnings: int = 0
     failures: int = 0
+    mismatches: int = 0
     first_saved_post: str | None = None
     last_saved_post: str | None = None
     results: list[str] = field(default_factory=list)
     scope: str = ""
     unfinished: set[tuple[str, str | None]] = field(default_factory=set)
     total_posts: int | None = None
+    batch_size: int | None = None
+    started_at: float = field(default_factory=time.monotonic)
+    finalized: bool = False
 
     def counts(self) -> str:
         return (
@@ -232,6 +390,18 @@ class RunProgress:
         )
 
     def update(self, status: str, detail: str = "") -> None:
+        if status.lower() not in {
+            "starting",
+            "scanning",
+            "scanning posts",
+            "scanning media photos",
+            "scanning media videos",
+            "scanning thread",
+            "scanning history",
+            "running",
+            "waiting",
+        }:
+            self.finalized = True
         if self.path is None:
             return
         attempted = (
@@ -239,23 +409,63 @@ class RunProgress:
             if self.total_posts is not None
             else str(self.attempted)
         )
-        text = (
-            f"Status: {status}\nTarget: {self.url}\n\n"
-            f"Media files saved: {self.saved}\nPosts attempted: {attempted}\n"
-            f"Completed posts skipped: {self.skipped}\nFailures: {self.failures}\n"
-        )
+        expected_total = self.expected if self.expected > 0 else self.saved
+        match_label = "MATCH" if self.saved == expected_total else "MISMATCH"
+        lines = [
+            f"Status: {status}",
+            f"Target: {self.url}",
+            "",
+            f"Media files saved: {self.saved}",
+            f"Posts attempted: {attempted}",
+            f"Completed posts skipped: {self.skipped}",
+            f"Failures: {self.failures}",
+            (
+                f"Warnings: {self.warnings} | Errors: {self.failures} | "
+                f"Mismatches: {self.mismatches}"
+            ),
+        ]
         if self.scope:
-            text += f"Profile scan: {self.scope}\nUnfinished selections attempted: {len(self.unfinished)}\n"
+            lines.append(f"Profile scan: {self.scope}")
+            lines.append(f"Unfinished selections attempted: {len(self.unfinished)}")
         if self.first_saved_post:
-            text += (
-                f"First post saved: {self.first_saved_post}\n"
-                f"Last post saved: {self.last_saved_post}\n"
-            )
+            lines.append(f"First post saved: {self.first_saved_post}")
+            lines.append(f"Last post saved: {self.last_saved_post}")
         if detail:
-            text += f"\n{detail}\n"
+            lines.append("")
+            lines.append(detail)
         if self.results:
-            text += "\nResults\n" + "\n".join(self.results) + "\n"
+            lines.append("")
+            lines.append("Results")
+            lines.extend(self.results)
+        elapsed = int(max(0.0, time.monotonic() - self.started_at))
+        batch_suffix = ""
+        if self.batch_size and self.attempted:
+            batches = (self.attempted + self.batch_size - 1) // self.batch_size
+            batch_suffix = (
+                f" across {media_downloader.pluralize(batches, 'batch', 'batches')}"
+            )
+        lines.extend(
+            [
+                "",
+                "Summary:",
+                f"  Status: {status.lower()} (elapsed: {media_downloader.format_duration(elapsed)})",
+                (
+                    f"  Downloaded: {media_downloader.pluralize(self.attempted, 'post')}, "
+                    f"{media_downloader.pluralize(self.saved, 'media file')} "
+                    f"(expected {expected_total} — {match_label}){batch_suffix}"
+                ),
+                (
+                    f"  Issues: {media_downloader.pluralize(self.warnings, 'warning')}, "
+                    f"{media_downloader.pluralize(self.failures, 'error')}, "
+                    f"{media_downloader.pluralize(self.mismatches, 'mismatch', 'mismatches')}"
+                ),
+            ]
+        )
+        if detail:
+            lines.append(f"  Note: {detail}")
+        text = "\n".join(lines) + "\n"
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_suffix(self.path.suffix + ".tmp")
             temporary.write_text(text, encoding="utf-8")
             temporary.replace(self.path)
@@ -305,6 +515,21 @@ class Checkpoint:
 def checkpoint_path(handle: str, state_dir: Path | None = None) -> Path:
     folder = state_dir if state_dir is not None else media_downloader.DEFAULT_STATE_DIR
     return folder / f"x_photos_{handle.casefold()}.json"
+
+
+def history_checkpoint_path(state_dir: Path | None = None) -> Path:
+    folder = state_dir if state_dir is not None else media_downloader.DEFAULT_STATE_DIR
+    return folder / "x_history.json"
+
+
+def is_history_url(url: str) -> bool:
+    """Return True when url points to X's viewing history timeline (/i/history)."""
+    target = urlsplit(url.strip())
+    return (
+        target.scheme in {"http", "https"}
+        and target.netloc.lower() in X_HOSTS
+        and HISTORY_PATH.fullmatch(target.path) is not None
+    )
 
 
 def read_checkpoint(path: Path) -> Checkpoint | None:
@@ -366,16 +591,15 @@ def read_checkpoint(path: Path) -> Checkpoint | None:
 
 
 @contextmanager
-def profile_checkpoint(
-    state_dir: Path, handle: str, *, fresh: bool = False
+def checkpoint_session(
+    path: Path, label: str, *, fresh: bool = False
 ) -> Iterator[Checkpoint]:
-    path = checkpoint_path(handle, state_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as err:
-            raise RuntimeError(f"A download is already running for @{handle}.") from err
+            raise RuntimeError(f"A download is already running for {label}.") from err
         previous = None if fresh else read_checkpoint(path)
         checkpoint = previous or Checkpoint(path, {})
         if fresh and path.exists():
@@ -389,20 +613,42 @@ def profile_checkpoint(
         yield checkpoint
 
 
+@contextmanager
+def profile_checkpoint(
+    state_dir: Path, handle: str, *, fresh: bool = False
+) -> Iterator[Checkpoint]:
+    with checkpoint_session(
+        checkpoint_path(handle, state_dir), f"@{handle}", fresh=fresh
+    ) as checkpoint:
+        yield checkpoint
+
+
+@contextmanager
+def history_checkpoint(state_dir: Path, *, fresh: bool = False) -> Iterator[Checkpoint]:
+    with checkpoint_session(
+        history_checkpoint_path(state_dir), "X history", fresh=fresh
+    ) as checkpoint:
+        yield checkpoint
+
+
 def normalize_target(url: str) -> str:
     target = urlsplit(url.strip())
     if target.scheme not in {"http", "https"} or target.netloc.lower() not in X_HOSTS:
         raise ValueError(
-            "Pass an https://x.com or https://twitter.com profile, post, photo, or video URL."
+            "Pass an https://x.com or https://twitter.com profile, history (/i/history), post, photo, or video URL."
         )
 
+    if HISTORY_PATH.fullmatch(target.path):
+        return HISTORY_URL
     post = POST_PATH.fullmatch(target.path)
     if post:
         return ORIGIN + target.path.rstrip("/")
     profile = PROFILE_PATH.fullmatch(target.path)
     if profile and profile[1].lower() not in NON_PROFILE_PATHS:
         return f"{ORIGIN}/{profile[1]}"
-    raise ValueError("Pass an X profile, post, /photo/N, or /video/N URL.")
+    raise ValueError(
+        "Pass an X profile, history (/i/history), post, /photo/N, or /video/N URL."
+    )
 
 
 def requires_sign_in(page: Page) -> bool:
@@ -468,7 +714,7 @@ def scroll_batches(
 
 def timeline_posts(
     page: Page,
-    handle: str,
+    handle: str | None,
     timeout: float,
     pause_requested: Callable[[], bool],
     *,
@@ -478,7 +724,8 @@ def timeline_posts(
     articles = page.locator(TIMELINE_POST)
     empty = page.get_by_text(
         re.compile(
-            r"hasn[’']t (?:posted|shared)|no (?:posts|media|videos|photos) yet", re.I
+            r"hasn[’']t (?:posted|shared)|no (?:posts|media|videos|photos|history) yet|haven[’']t viewed",
+            re.I,
         )
     )
     articles.or_(empty).first.wait_for(state="visible", timeout=timeout * 1000)
@@ -488,7 +735,7 @@ def timeline_posts(
     ]:
         return articles.evaluate_all(TIMELINE_MEDIA, MEDIA_LINK)
 
-    expected_handle = handle.casefold()
+    expected_handle = handle.casefold() if handle is not None else None
     seen: set[str] = set()
     for batch in scroll_batches(page, read_articles, pause_requested):
         for post_id, links, reposter, primary, kinds in batch:
@@ -500,19 +747,20 @@ def timeline_posts(
             post = POST_PATH.fullmatch(address.path)
             if address.hostname not in X_HOSTS or not post or post[2] != post_id:
                 continue
-            if reposter is not None:
-                if not include_reposts:
-                    continue
-                if reposter:
-                    repost_url = urlsplit(reposter)
-                    if (
-                        repost_url.hostname not in X_HOSTS
-                        or repost_url.path.rstrip("/").casefold()
-                        != f"/{expected_handle}"
-                    ):
+            if expected_handle is not None:
+                if reposter is not None:
+                    if not include_reposts:
                         continue
-            elif post[1].casefold() != expected_handle:
-                continue
+                    if reposter:
+                        repost_url = urlsplit(reposter)
+                        if (
+                            repost_url.hostname not in X_HOSTS
+                            or repost_url.path.rstrip("/").casefold()
+                            != f"/{expected_handle}"
+                        ):
+                            continue
+                elif post[1].casefold() != expected_handle:
+                    continue
 
             post_url = f"{ORIGIN}/{post[1]}/status/{post_id}"
             attachments = dict.fromkeys(
@@ -620,15 +868,81 @@ def scan_button(page: Page, target: PostTarget, post_id: str) -> Locator | None:
     return article.locator(POST_BUTTON).first if article is not None else None
 
 
-def notify_discord(args: argparse.Namespace, status: str, detail: str) -> None:
-    if args.setup_only or not args.webhook_url:
-        return
+def format_target_label(url: str) -> str:
+    """Return '@handle (url)' for X profiles, 'X history (url)' for history, or 'url'."""
+    if not url:
+        return "X target"
+    if HISTORY_PATH.fullmatch(urlsplit(url).path):
+        return f"X history ({url})"
+    match = PROFILE_PATH.fullmatch(urlsplit(url).path)
+    if match:
+        return f"@{match[1]} ({url})"
+    return url
+
+
+def format_run_notification(status: str, url: str, progress: RunProgress) -> str:
+    """Format a run-level Discord notification matching the IG scripts' standard."""
+    target_label = format_target_label(url or progress.url)
+    elapsed_str = media_downloader.format_duration(
+        int(max(0.0, time.monotonic() - progress.started_at))
+    )
+    batch_part = ""
+    if progress.batch_size and progress.attempted:
+        batches = (progress.attempted + progress.batch_size - 1) // progress.batch_size
+        batch_part = (
+            f" across {media_downloader.pluralize(batches, 'batch', 'batches')}"
+        )
+    if status == "paused":
+        msg = (
+            f"⏸️ Paused X media download for {target_label} — "
+            f"{progress.attempted} post(s), {progress.saved} media downloaded so far"
+            f"{batch_part} in {elapsed_str}."
+        )
+        if progress.skipped:
+            msg += f" Skipped: {progress.skipped}."
+        if progress.failures:
+            msg += f" Errors: {progress.failures}."
+        msg += " Re-run with the same URL to resume."
+        return msg
+
+    expected_total = progress.expected if progress.expected > 0 else progress.saved
+    if progress.failures > 0:
+        msg = (
+            f"⚠️ X media download finished with unfinished downloads for {target_label} — "
+            f"{progress.attempted} post(s), {progress.saved} media downloaded "
+            f"(expected {expected_total}){batch_part} in {elapsed_str}."
+        )
+    else:
+        msg = (
+            f"✅ All X media downloaded for {target_label} — "
+            f"{progress.attempted} post(s), {progress.saved} media downloaded"
+            f"{batch_part} in {elapsed_str}."
+        )
+    if progress.skipped:
+        msg += f" Skipped: {progress.skipped}."
+    if progress.warnings:
+        msg += f" Warnings: {progress.warnings}."
+    if progress.failures:
+        msg += f" Errors: {progress.failures}."
+    if progress.mismatches:
+        msg += f" Mismatches: {progress.mismatches}."
+    return msg
+
+
+def notify_discord(args: argparse.Namespace, message: str) -> bool:
+    """Post a Discord notification when a webhook is configured."""
+    if getattr(args, "setup_only", False):
+        return False
+    webhook_url = (getattr(args, "webhook_url", None) or "").strip()
+    if not webhook_url:
+        return False
     try:
-        media_downloader.send_discord(
-            args.webhook_url, f"X media download {status}\n{args.url}\n{detail[:1400]}"
+        return media_downloader.send_discord(
+            webhook_url, message, user_agent="twitter-posts-auto/1.0"
         )
     except ValueError:
         logging.warning("Discord webhook URL is invalid.")
+        return False
 
 
 def wait_for_download_delay(
@@ -738,26 +1052,68 @@ def download_post(
             item.kind == "photo" and (old_photos is None or item.index in old_photos)
         )
 
-    def attempt(button: Locator) -> DownloadResult | None:
+    def attempt(
+        button: Locator,
+        *,
+        item_url: str | None = None,
+        notify_failure: bool = True,
+    ) -> DownloadResult | None:
         if before_click():
             return None
+        target_url = item_url or post
         try:
             result = click_download(page, button, args.timeout)
         except PlaywrightError as err:
             result = DownloadResult(0, 0, str(err).partition("\n")[0])
+        toast_kind = media_downloader.classify_toast(result.text).kind
+        progress.expected += result.total
         if result.saved:
             progress.saved += result.saved
             progress.first_saved_post = progress.first_saved_post or post
             progress.last_saved_post = post
-        logging.log(
-            logging.INFO
-            if result.total and result.saved == result.total
-            else logging.WARNING,
-            "%s %s",
-            post,
-            result.text,
+        mismatch = result.saved != result.total
+        if mismatch:
+            progress.mismatches += 1
+        if toast_kind == "warning":
+            progress.warnings += 1
+        if toast_kind == "error" or not result.total or mismatch:
+            logging.warning("Download issue on %s: %s", target_url, result.text)
+        elif toast_kind == "warning":
+            logging.warning("Download warning on %s: %s", target_url, result.text)
+            notify_discord(
+                args, f"⚠️ Downloaded with warning on {target_url}: {result.text}"
+            )
+        else:
+            logging.info("Saved %s (%s)", target_url, result.text)
+        if notify_failure:
+            if toast_kind == "error" or result.saved <= 0:
+                notify_discord(
+                    args, f"❌ Download failed on {target_url}: {result.text}"
+                )
+            elif mismatch:
+                notify_discord(
+                    args,
+                    f"⚠️ Media count mismatch on {target_url}: "
+                    f"downloaded {result.saved} of {result.total} expected ({result.text})",
+                )
+        if progress.batch_size and progress.attempted:
+            batch_num = (progress.attempted - 1) // progress.batch_size + 1
+            slot_num = (progress.attempted - 1) % progress.batch_size + 1
+            prefix = f"- Batch {batch_num}, Post {slot_num}: "
+        else:
+            prefix = "- "
+        flag = " [MISMATCH]" if mismatch else ""
+        status_tag = (
+            " [error]"
+            if toast_kind == "error" or (result.total == 0 and result.saved == 0)
+            else " [warning]"
+            if toast_kind == "warning"
+            else ""
         )
-        progress.record(f"{post}: {result.text}")
+        detail_note = f" — {result.text}" if status_tag or flag else ""
+        progress.record(
+            f"{prefix}{target_url}{status_tag} media: {result.saved}/{result.total}{flag}{detail_note}"
+        )
         return result
 
     expected = checkpoint.expected.get(post_id, 0) if checkpoint else 0
@@ -894,7 +1250,7 @@ def download_post(
             or (exact is None and kind is None and remaining is None)
         )
     ):
-        result = attempt(button)
+        result = attempt(button, notify_failure=False)
         if result is None:
             return
         remember_size(result.total)
@@ -912,7 +1268,7 @@ def download_post(
                 items, exact, kinds, from_permalink=True
             )
             if not result.total and kind is None and items:
-                result = attempt(button)
+                result = attempt(button, notify_failure=False)
                 if result is None:
                     return
                 remember_size(result.total)
@@ -929,12 +1285,9 @@ def download_post(
             )
         if expected > len(items):
             complete_catalog = False
-            logging.error(
-                "Found only %s of %s attachment links for %s.",
-                len(items),
-                expected,
-                post,
-            )
+            msg = f"Found only {len(items)} of {expected} attachment links for {post}."
+            logging.error("%s", msg)
+            notify_discord(args, f"⚠️ {msg}")
 
     selected = [
         item
@@ -946,6 +1299,7 @@ def download_post(
         message = f"Could not find the requested native attachments for {post}."
         logging.error("%s", message)
         progress.record(message)
+        notify_discord(args, f"❌ {message}")
         return
 
     total_selected = len(selected)
@@ -977,12 +1331,18 @@ def download_post(
                 ),
                 timeout=args.timeout * 1000,
             )
-            result = attempt(page.locator(VIEWER_BUTTON).first)
+            result = attempt(
+                page.locator(VIEWER_BUTTON).first,
+                item_url=item.url,
+                notify_failure=True,
+            )
         except PlaywrightError as err:
             progress.failures += 1
-            logging.error(
-                "Could not open %s: %s", item.url, str(err).partition("\n")[0]
-            )
+            err_line = str(err).partition("\n")[0]
+            message = f"Could not open {item.url}: {err_line}"
+            logging.error("%s", message)
+            progress.record(message)
+            notify_discord(args, f"❌ Download failed on {item.url}: {err_line}")
             continue
         if result is None:
             break
@@ -1004,7 +1364,11 @@ def download_post(
         )
     elif only is None and (args.limit is None or progress.saved < args.limit):
         progress.failures += 1
-        progress.record(f"{post}: attachment count unconfirmed. Kept for retry.")
+        message = f"{post}: attachment count unconfirmed. Kept for retry."
+        progress.record(message)
+        notify_discord(
+            args, f"⚠️ Attachment count unconfirmed on {post}. Kept for retry."
+        )
 
 
 def download_posts(
@@ -1021,8 +1385,9 @@ def download_posts(
     from playwright.sync_api import Error as PlaywrightError
 
     progress = progress if progress is not None else RunProgress("")
-    progress.update("Scanning", "Looking for unfinished posts.")
     pacing: DownloadPacing = args.pacing
+    progress.batch_size = pacing.batch_size
+    progress.update("Scanning", "Looking for unfinished posts.")
     delay_due = False
     attempted_posts: set[str] = set()
 
@@ -1101,6 +1466,7 @@ def download_posts(
             message = f"Could not download {post}: {err}".partition("\n")[0]
             logging.error("%s", message)
             progress.record(message)
+            notify_discord(args, f"❌ {message}")
         if checkpoint:
             for kind in (None, "photo", "video"):
                 if checkpoint.is_complete(post_id, kind):
@@ -1122,7 +1488,12 @@ def download_posts(
     summary = progress.counts()
     progress.update(status.capitalize(), summary)
     logging.info("%s", summary)
-    notify_discord(args, status, summary)
+    notify_discord(
+        args,
+        format_run_notification(
+            status, getattr(args, "url", "") or progress.url, progress
+        ),
+    )
     return int(progress.failures > 0)
 
 
@@ -1167,6 +1538,360 @@ def profile_posts(
         )
 
 
+def read_conversation_cells(page: Page) -> list[ThreadCell]:
+    """Read conversation cells (posts, separators, and stop markers) in DOM order."""
+    raw_items = page.evaluate(CONVERSATION_CELLS, MEDIA_LINK)
+    cells: list[ThreadCell] = []
+    for item in raw_items or ():
+        kind = str(item.get("kind", ""))
+        if kind != "post":
+            cells.append(ThreadCell(kind=kind))
+            continue
+        cells.append(
+            ThreadCell(
+                kind="post",
+                post_id=item.get("id") or None,
+                author=item.get("author") or None,
+                is_main=bool(item.get("isMain")),
+                media=tuple(item.get("media") or ()),
+                kinds=tuple(item.get("kinds") or ()),
+                connects_below=bool(item.get("connectsBelow")),
+                connects_above=bool(item.get("connectsAbove")),
+            )
+        )
+    return cells
+
+
+def find_focal_index(cells: list[ThreadCell], focal_id: str) -> int | None:
+    """Return the index of the focal status post inside conversation cells."""
+    for idx, cell in enumerate(cells):
+        if cell.kind == "post" and cell.post_id == focal_id:
+            return idx
+    for idx, cell in enumerate(cells):
+        if cell.kind == "post" and cell.is_main:
+            return idx
+    return None
+
+
+def topmost_same_author_ancestor(
+    cells: list[ThreadCell], focal_id: str, author: str
+) -> ThreadCell | None:
+    """Return the topmost contiguous same-author ancestor above the focal post."""
+    focal_idx = find_focal_index(cells, focal_id)
+    if focal_idx is None:
+        return None
+    expected = author.casefold()
+    topmost: ThreadCell | None = None
+    for idx in range(focal_idx - 1, -1, -1):
+        cell = cells[idx]
+        if cell.kind == "stop":
+            break
+        if cell.kind != "post":
+            continue
+        if not cell.author or cell.author.casefold() != expected:
+            break
+        if cell.post_id and cell.post_id != focal_id:
+            topmost = cell
+    return topmost
+
+
+def direct_same_author_reply_clusters(
+    cells: list[ThreadCell], focal_id: str, author: str
+) -> tuple[list[list[ThreadCell]], bool]:
+    """Group replies below the focal post into clusters and return same-author direct clusters.
+
+    Returns (same_author_clusters, reached_stop_section).
+    Replies by the author inside another user's reply cluster are ignored because
+    they reply to that user rather than directly continuing the focal post.
+    """
+    focal_idx = find_focal_index(cells, focal_id)
+    if focal_idx is None:
+        return [], False
+    expected = author.casefold()
+    clusters: list[list[ThreadCell]] = []
+    current: list[ThreadCell] | None = None
+    reached_stop = False
+    for cell in cells[focal_idx + 1 :]:
+        if cell.kind == "stop":
+            reached_stop = True
+            break
+        if cell.kind != "post":
+            current = None
+            continue
+        if current is not None and (current[-1].connects_below or cell.connects_above):
+            current.append(cell)
+        else:
+            current = [cell]
+            clusters.append(current)
+
+    author_clusters: list[list[ThreadCell]] = []
+    seen_heads: set[str] = set()
+    for cluster in clusters:
+        head = cluster[0]
+        if (
+            head.post_id
+            and head.post_id != focal_id
+            and head.author
+            and head.author.casefold() == expected
+            and head.post_id not in seen_heads
+        ):
+            seen_heads.add(head.post_id)
+            author_clusters.append(cluster)
+    return author_clusters, reached_stop
+
+
+def target_from_thread_cell(
+    cell: ThreadCell, author: str, *, kind_filter: str | None = None
+) -> PostTarget | None:
+    """Convert a conversation post cell into a PostTarget if it has matching media."""
+    if not cell.post_id:
+        return None
+    post_author = cell.author or author
+    post_url = f"{ORIGIN}/{post_author}/status/{cell.post_id}"
+    attachments = dict.fromkeys(
+        ORIGIN + urlsplit(link).path.rstrip("/")
+        for link in cell.media
+        if urlsplit(link).hostname in X_HOSTS
+        and urlsplit(link)
+        .path.casefold()
+        .startswith(post_url.casefold().removeprefix(ORIGIN) + "/")
+    )
+    if not attachments and not cell.kinds:
+        return None
+    if kind_filter is not None and kind_filter not in cell.kinds:
+        return None
+    return PostTarget(
+        post_url,
+        tuple(attachments),
+        kind=kind_filter,
+        kinds=cell.kinds,
+    )
+
+
+def discover_self_thread(
+    page: Page,
+    start_url: str,
+    args: argparse.Namespace,
+    pause_requested: Callable[[], bool],
+    progress: RunProgress,
+    *,
+    set_total: bool = True,
+) -> list[PostTarget]:
+    """Walk up to the topmost same-author post, then collect linear self-thread replies.
+
+    Skips text-only same-author replies while continuing down the chain, and stops
+    if the author has multiple separate direct reply branches under a post.
+    """
+    match = POST_PATH.fullmatch(urlsplit(start_url).path)
+    if match is None or match[3] is not None:
+        raise ValueError(
+            "--thread requires an X post URL without /photo/N or /video/N."
+        )
+    author = match[1]
+    start_id = match[2]
+    kind_filter = MEDIA_TYPES[args.media_type]
+
+    def open_and_read(post_id: str) -> list[ThreadCell]:
+        url = f"{ORIGIN}/{author}/status/{post_id}"
+        open_target(page, url, args.timeout, args.login_timeout)
+        deadline = time.monotonic() + args.timeout
+        while True:
+            cells = read_conversation_cells(page)
+            if find_focal_index(cells, post_id) is not None:
+                # Give replies a brief moment to settle beneath the focal post.
+                page.wait_for_timeout(500)
+                return read_conversation_cells(page)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"Post did not load in time at {url}.")
+            page.wait_for_timeout(min(250, remaining * 1000))
+
+    # Phase 1: Walk upward to the topmost contiguous same-author post.
+    current_id = start_id
+    visited_up: set[str] = set()
+    progress.update("Scanning Thread", f"Finding top post of @{author}'s thread...")
+    cells = open_and_read(current_id)
+    for _ in range(MAX_THREAD_ROOT_HOPS):
+        if pause_requested():
+            return []
+        ancestor = topmost_same_author_ancestor(cells, current_id, author)
+        if ancestor is None or not ancestor.post_id or ancestor.post_id in visited_up:
+            break
+        visited_up.add(current_id)
+        current_id = ancestor.post_id
+        logging.info(
+            "Found earlier thread post %s/%s/status/%s; checking for thread root.",
+            ORIGIN,
+            author,
+            current_id,
+        )
+        cells = open_and_read(current_id)
+
+    if current_id != start_id:
+        logging.info(
+            "Starting thread from top post %s/%s/status/%s", ORIGIN, author, current_id
+        )
+
+    # Phase 2: Walk downward through single linear same-author continuations.
+    targets: list[PostTarget] = []
+    visited: set[str] = set()
+    scanned = 0
+    while scanned < MAX_THREAD_POSTS and not pause_requested():
+        post_url = f"{ORIGIN}/{author}/status/{current_id}"
+        visited.add(current_id)
+        scanned += 1
+        focal_idx = find_focal_index(cells, current_id)
+        if focal_idx is not None:
+            target = target_from_thread_cell(
+                cells[focal_idx], author, kind_filter=kind_filter
+            )
+            if target is not None:
+                targets.append(target)
+                logging.info("Thread post %d: %s", scanned, post_url)
+            else:
+                logging.info(
+                    "Skipping thread post %d without matching media (%s); checking next reply.",
+                    scanned,
+                    post_url,
+                )
+
+        # Collect direct same-author reply clusters below the focal post.
+        reply_heads: dict[str, ThreadCell] = {}
+        clusters, reached_stop = direct_same_author_reply_clusters(
+            cells, current_id, author
+        )
+        for cluster in clusters:
+            head = cluster[0]
+            if head.post_id and head.post_id not in visited:
+                reply_heads.setdefault(head.post_id, head)
+
+        for _ in range(THREAD_REPLY_SCROLLS):
+            if len(reply_heads) > 1 or reached_stop or pause_requested():
+                break
+            before_y = page.evaluate("window.scrollY")
+            page.evaluate("window.scrollBy(0, Math.floor(window.innerHeight * 0.8))")
+            page.wait_for_timeout(1000)
+            scrolled_cells = read_conversation_cells(page)
+            more_clusters, reached_stop = direct_same_author_reply_clusters(
+                scrolled_cells, current_id, author
+            )
+            for cluster in more_clusters:
+                head = cluster[0]
+                if head.post_id and head.post_id not in visited:
+                    reply_heads.setdefault(head.post_id, head)
+            if page.evaluate("window.scrollY") == before_y:
+                break
+
+        if not reply_heads:
+            logging.info("Reached end of self-thread after %d post(s).", scanned)
+            break
+        if len(reply_heads) > 1:
+            stop_msg = (
+                f"Stopping thread download after {post_url}: "
+                f"@{author} has {len(reply_heads)} separate direct replies."
+            )
+            logging.info("%s", stop_msg)
+            progress.update("Scanning Thread", stop_msg)
+            break
+        next_id = next(iter(reply_heads))
+        current_id = next_id
+        if pause_requested():
+            break
+        progress.update(
+            "Scanning Thread",
+            f"Following thread continuation {ORIGIN}/{author}/status/{current_id}",
+        )
+        cells = open_and_read(current_id)
+
+    if set_total:
+        planned = (
+            min(len(targets), args.max_posts)
+            if args.max_posts is not None
+            else len(targets)
+        )
+        progress.total_posts = planned
+    logging.info(
+        "Collected %d thread post(s) with media (%d post(s) scanned in thread).",
+        len(targets),
+        scanned,
+    )
+    return targets
+
+
+def history_posts(
+    page: Page,
+    args: argparse.Namespace,
+    pause_requested: Callable[[], bool],
+    progress: RunProgress,
+) -> Iterator[PostTarget]:
+    """Stream media posts from X's /i/history timeline as you scroll."""
+    kind = MEDIA_TYPES[args.media_type]
+    logging.info("Scanning History.")
+    progress.update("Scanning History")
+    open_target(page, HISTORY_URL, args.timeout, args.login_timeout)
+    page.evaluate("window.scrollTo(0, 0)")
+    yield from timeline_posts(
+        page,
+        None,
+        args.timeout,
+        pause_requested,
+        kind=kind,
+    )
+
+
+def expand_self_threads(
+    targets: Iterator[PostTarget],
+    detail_tab: Callable[[], Page],
+    args: argparse.Namespace,
+    pause_requested: Callable[[], bool],
+    progress: RunProgress,
+    checkpoint: Checkpoint | None,
+    inventory: profile_scan.LinkInventory | None = None,
+) -> Iterator[PostTarget]:
+    """Expand each unfinished media post into its linear same-author thread on the detail tab."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    seen_ids: set[str] = set()
+    for item in targets:
+        if pause_requested():
+            return
+        post_id = item.url.rsplit("/", 1)[1]
+        if post_id in seen_ids:
+            continue
+        if checkpoint and checkpoint.is_complete(post_id, item.kind):
+            seen_ids.add(post_id)
+            yield item
+            continue
+        try:
+            thread_targets = discover_self_thread(
+                detail_tab(),
+                item.url,
+                args,
+                pause_requested,
+                progress,
+                set_total=False,
+            )
+        except SignInRequired:
+            raise
+        except (RuntimeError, PlaywrightError) as err:
+            logging.warning(
+                "Could not inspect thread for %s (%s); downloading post alone.",
+                item.url,
+                str(err).partition("\n")[0],
+            )
+            thread_targets = [item]
+        if not thread_targets:
+            thread_targets = [item]
+        for thread_item in thread_targets:
+            tid = thread_item.url.rsplit("/", 1)[1]
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            if inventory is not None:
+                inventory.remember([thread_item.url])
+            yield thread_item
+
+
 def run(
     args: argparse.Namespace,
     pause_requested: Callable[[], bool],
@@ -1187,6 +1912,26 @@ def run(
         )
         media_downloader.restore_default_download_behavior(browser)
         context = browser.contexts[0]
+
+        from playwright.sync_api import Error as PlaywrightError
+
+        def _on_console(msg: object) -> None:
+            try:
+                text = msg.text  # type: ignore[attr-defined]
+                msg_type = msg.type  # type: ignore[attr-defined]
+                browser_log.info("[console.%s] %s", msg_type, text)
+                if "[mediadownloader]" in text:
+                    logging.info("[browser] %s", text)
+            except PlaywrightError:
+                logging.debug(
+                    "Failed to capture browser console message", exc_info=True
+                )
+
+        def _on_weberror(err: object) -> None:
+            browser_log.error("[pageerror] %s", err.error)  # type: ignore[attr-defined]
+
+        context.on("console", _on_console)
+        context.on("weberror", _on_weberror)
         ready, message = verify_media_downloader_extension(
             context, args.extension_dir, reload_extension=args.reload_chrome_extension
         )
@@ -1198,8 +1943,63 @@ def run(
             progress.update("Ready", "Chrome is open. Sign in to X if prompted.")
             return 0
 
+        if HISTORY_PATH.fullmatch(urlsplit(target).path):
+            with (
+                history_checkpoint(args.state_dir, fresh=args.fresh) as checkpoint,
+                ExitStack() as stack,
+            ):
+                tabs = profile_scan.ProfileTabs(context, stack)
+                timeline = tabs.listing
+                logging.info("Opened the X history listing tab.")
+                logging.info("History progress: %s", checkpoint.path)
+                thread_label = ", thread" if getattr(args, "thread", False) else ""
+                progress.scope = f"history, {args.media_type}, as-you-go{thread_label}"
+                inv_path = args.state_dir / f"x_history_{args.media_type}.txt"
+                inventory = profile_scan.LinkInventory(inv_path)
+                logging.info("Link inventory: %s", inv_path)
+
+                def history_discovered() -> Iterator[PostTarget]:
+                    for item in history_posts(
+                        timeline, args, pause_requested, progress
+                    ):
+                        inventory.remember([item.url])
+                        yield item
+
+                queue: Iterator[PostTarget] = history_discovered()
+                if getattr(args, "thread", False):
+                    queue = expand_self_threads(
+                        queue,
+                        tabs.detail,
+                        args,
+                        pause_requested,
+                        progress,
+                        checkpoint,
+                        inventory,
+                    )
+                return download_posts(
+                    timeline,
+                    queue,
+                    args,
+                    pause_requested,
+                    checkpoint=checkpoint,
+                    progress=progress,
+                    detail_tab=tabs.detail,
+                )
+
         post_match = POST_PATH.fullmatch(urlsplit(target).path)
         if post_match:
+            if getattr(args, "thread", False):
+                with profile_scan.working_tab(context) as page:
+                    targets = discover_self_thread(
+                        page, target, args, pause_requested, progress
+                    )
+                    return download_posts(
+                        page,
+                        iter(targets),
+                        args,
+                        pause_requested,
+                        progress=progress,
+                    )
             post = PostTarget(
                 f"{ORIGIN}/{post_match[1]}/status/{post_match[2]}",
                 kind=MEDIA_TYPES[args.media_type],
@@ -1310,6 +2110,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="include reposted photos and videos from the account's Posts tab",
     )
+    parser.add_argument(
+        "--thread",
+        action="store_true",
+        help="walk to the top of a same-author post thread and download linear replies until branching",
+    )
     # Accept the older CLI switches so existing commands still run.
     tab_mode = parser.add_mutually_exclusive_group()
     tab_mode.add_argument("--single-tab", action="store_true", help=argparse.SUPPRESS)
@@ -1348,7 +2153,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--webhook-url",
-        default=os.getenv("X_DISCORD_WEBHOOK_URL") or os.getenv("DISCORD_WEBHOOK_URL"),
+        default=(
+            (os.getenv("X_DISCORD_WEBHOOK_URL") or "").strip()
+            or (os.getenv("DISCORD_WEBHOOK_URL") or "").strip()
+        ),
         help="optional Discord webhook (X_DISCORD_WEBHOOK_URL or DISCORD_WEBHOOK_URL)",
     )
     parser.add_argument(
@@ -1375,8 +2183,23 @@ def main(argv: list[str] | None = None) -> int:
         help="open Chrome and load the extension without downloading",
     )
     parser.add_argument(
-        "--summary-file", type=Path, help="write live progress to this text file"
+        "--log-file",
+        type=Path,
+        default=DEFAULT_LOG_FILE,
+        help=f"session log file, overwritten each run (default: {DEFAULT_LOG_FILE})",
     )
+    parser.add_argument(
+        "--summary-file",
+        type=Path,
+        default=DEFAULT_SUMMARY_FILE,
+        help=f"write live progress to this text file (default: {DEFAULT_SUMMARY_FILE})",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="enable debug logging and browser console output in the terminal",
+    )
+    parser.add_argument("--no-console-log", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--pause-file", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not args.url:
@@ -1390,10 +2213,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--limit must be at least 1")
     if args.max_posts is not None and args.max_posts < 1:
         parser.error("--max-posts must be at least 1")
-    if args.fresh and (
-        args.setup_only or not PROFILE_PATH.fullmatch(urlsplit(args.url).path)
+    is_history = HISTORY_PATH.fullmatch(urlsplit(args.url).path) is not None
+    is_profile = PROFILE_PATH.fullmatch(urlsplit(args.url).path) is not None
+    if args.fresh and (args.setup_only or not (is_profile or is_history)):
+        parser.error("--fresh requires a profile or /i/history download run")
+    if is_history and args.scan_mode != "as-you-go":
+        parser.error("/i/history only supports --scan-mode as-you-go")
+    post_target = POST_PATH.fullmatch(urlsplit(args.url).path)
+    if args.thread and (
+        args.setup_only
+        or not (is_history or (post_target is not None and post_target[3] is None))
     ):
-        parser.error("--fresh requires a profile download run")
+        parser.error(
+            "--thread requires a direct post URL (without /photo/N or /video/N) or /i/history"
+        )
     if not 1 <= args.cdp_port <= 65535:
         parser.error("--cdp-port must be between 1 and 65535")
     if args.timeout < 1 or args.login_timeout < 1:
@@ -1404,8 +2237,11 @@ def main(argv: list[str] | None = None) -> int:
 
     from playwright.sync_api import Error as PlaywrightError
 
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    configure_logging(
+        args.log_file.expanduser(),
+        verbose=args.verbose,
+        console=not args.no_console_log,
+        append=args.no_console_log,
     )
     if (
         args.single_tab
@@ -1415,6 +2251,11 @@ def main(argv: list[str] | None = None) -> int:
         logging.warning(
             "Scan as you go now keeps a listing tab and opens a detail tab when needed."
         )
+    if not args.setup_only:
+        if (args.webhook_url or "").strip():
+            logging.info("Discord notifications: enabled")
+        else:
+            logging.info("Discord webhook not configured; skipping notifications.")
     progress = RunProgress(
         args.url, args.summary_file.expanduser() if args.summary_file else None
     )
@@ -1425,9 +2266,7 @@ def main(argv: list[str] | None = None) -> int:
         if paused:
             raise KeyboardInterrupt
         paused = True
-        timestamp = (
-            datetime.now().isoformat(sep=" ", timespec="milliseconds").replace(".", ",")
-        )
+        timestamp = time.strftime("%H:%M:%S")
         os.write(
             2,
             f"{timestamp} INFO Pause requested. Finishing the current download.\n".encode(),
@@ -1436,8 +2275,14 @@ def main(argv: list[str] | None = None) -> int:
     is_profile_run = not args.setup_only and PROFILE_PATH.fullmatch(
         urlsplit(args.url).path
     )
+    is_history_run = not args.setup_only and HISTORY_PATH.fullmatch(
+        urlsplit(args.url).path
+    )
+    is_pausable_run = bool(
+        is_profile_run or is_history_run or (not args.setup_only and args.thread)
+    )
     pause_file = (
-        args.pause_file.expanduser() if args.pause_file and is_profile_run else None
+        args.pause_file.expanduser() if args.pause_file and is_pausable_run else None
     )
 
     def pause_requested() -> bool:
@@ -1447,20 +2292,31 @@ def main(argv: list[str] | None = None) -> int:
         raise KeyboardInterrupt
 
     old_handler = (
-        signal.signal(signal.SIGINT, request_pause) if is_profile_run else None
+        signal.signal(signal.SIGINT, request_pause) if is_pausable_run else None
     )
     old_term_handler = signal.signal(signal.SIGTERM, stop_run)
     try:
         return run(args, pause_requested, progress)
+    except (SignInRequired, UnconfirmedDownload) as err:
+        logging.error("%s", err)
+        progress.update("Failed", str(err))
+        notify_discord(args, f"⚠️ {str(err).partition(chr(10))[0]}")
+        return 1
     except (OSError, PlaywrightError, RuntimeError) as err:
         logging.error("%s", err)
         progress.update("Failed", str(err))
-        notify_discord(args, "failed", str(err).partition("\n")[0])
+        notify_discord(
+            args,
+            f"❌ X media automation stopped with an error: {type(err).__name__}: "
+            f"{str(err).partition(chr(10))[0]}",
+        )
         return 1
     except KeyboardInterrupt:
         progress.update("Stopped", "You can rerun the same profile to continue.")
         return 130
     finally:
+        if not progress.finalized:
+            progress.update("Stopped", "You can rerun the same profile to continue.")
         signal.signal(signal.SIGTERM, old_term_handler)
         if old_handler is not None:
             signal.signal(signal.SIGINT, old_handler)

@@ -387,10 +387,16 @@ def write_reels_summary(
     resumed_history: list[dict[str, Any]] | None = None,
     new_reels_count: int = 0,
     elapsed_seconds: int | None = None,
+    batch_unit: str = "row",
 ) -> None:
     """Atomically write the plain-text profile reels summary file."""
     summary_file.parent.mkdir(parents=True, exist_ok=True)
     match_label = "MATCH" if total_saved_media == total_expected_media else "MISMATCH"
+    is_batch = batch_unit == "batch"
+    unit_plural = "batches" if is_batch else "rows"
+    completed_label = "Batches completed" if is_batch else "Rows completed"
+    item_prefix = "Batch" if is_batch else "Row"
+    slot_prefix = "Reel" if is_batch else "Col"
     lines = [
         f"Status: {status}",
         f"Profile: @{username} ({reels_url})",
@@ -409,7 +415,7 @@ def write_reels_summary(
         lines.append(resume_note)
     lines.extend(
         [
-            f"Rows completed: {rows_completed}",
+            f"{completed_label}: {rows_completed}",
             f"Total reels downloaded: {saved_reels}",
             f"Total media expected: {total_expected_media}",
             f"Total media downloaded: {total_saved_media} ({match_label})",
@@ -434,7 +440,7 @@ def write_reels_summary(
             flag = " [MISMATCH]" if rec["mismatch"] else ""
             detail = f" — {rec['detail']}" if rec["detail"] else ""
             lines.append(
-                f"- Row {rec['row']}, Col {rec['col']}: {rec['url']} [{rec['status']}]{tag} "
+                f"- {item_prefix} {rec['row']}, {slot_prefix} {rec['col']}: {rec['url']} [{rec['status']}]{tag} "
                 f"media: {rec['saved']}/{rec['expected']}{flag}{detail}"
             )
     status_line = f"  Status: {status}"
@@ -449,7 +455,7 @@ def write_reels_summary(
                 f"  Downloaded: {pluralize(saved_reels, 'reel')}, "
                 f"{pluralize(total_saved_media, 'media file')} "
                 f"(expected {total_expected_media} — {match_label}) "
-                f"across {pluralize(rows_completed, 'row')}"
+                f"across {pluralize(rows_completed, batch_unit, unit_plural)}"
             ),
             (
                 f"  Issues: {pluralize(warnings_count, 'warning')}, "
@@ -887,13 +893,19 @@ def run_automation(args: argparse.Namespace) -> int:
     def notify(msg: str) -> None:
         send_discord(webhook_url, msg, dry_run=args.dry_run)
 
+    batch_size = getattr(args, "batch_size", None)
     try:
+        if batch_size is not None and batch_size < 1:
+            raise ValueError(f"--batch-size must be >= 1 (got {batch_size}).")
         choose_row_delay_minutes(args.delay_min, args.delay_max)
         choose_item_delay_seconds(args.item_delay_min, args.item_delay_max)
         cdp_port = resolve_cdp_port(args.cdp_port)
     except ValueError as err:
         log.error("%s", err)
         return 2
+    batch_unit = "batch" if batch_size is not None else "row"
+    batch_label = "Batch" if batch_size is not None else "Row"
+    slot_label = "Reel" if batch_size is not None else "Col"
 
     env_url = os.environ.get("IG_URL", "").strip() or os.environ.get("URL", "").strip()
     raw_url = (args.url or env_url).strip()
@@ -1027,6 +1039,7 @@ def run_automation(args: argparse.Namespace) -> int:
             resumed_history=resumed_history,
             new_reels_count=new_reels_count,
             elapsed_seconds=int(time.monotonic() - started_at),
+            batch_unit=batch_unit,
         )
 
     resources = ExitStack()
@@ -1227,23 +1240,30 @@ def run_automation(args: argparse.Namespace) -> int:
             )
             if full_scan:
                 flush_summary("running", note="Collecting links before downloading.")
-            for current_row, visible_codes_in_order in profile_scan.sequence(
+            sequenced = profile_scan.sequence(
                 rows, args.scan_mode, lambda: page.goto("about:blank"), paused
+            )
+            for current_row, visible_codes_in_order in profile_scan.rebatch_rows(
+                sequenced, batch_size, paused
             ):
                 if rows_completed > starting_rows:
                     delay_min = choose_row_delay_minutes(args.delay_min, args.delay_max)
                     if args.dry_run:
                         log.info(
-                            "[dry-run] Would sleep %d minute(s) after row %d before row %d.",
+                            "[dry-run] Would sleep %d minute(s) after %s %d before %s %d.",
                             delay_min,
+                            batch_unit,
                             rows_completed,
+                            batch_unit,
                             rows_completed + 1,
                         )
                     elif delay_min > 0:
                         log.info(
-                            "Row %d complete. Sleeping %d minute(s) before row %d...",
+                            "%s %d complete. Sleeping %d minute(s) before %s %d...",
+                            batch_label,
                             rows_completed,
                             delay_min,
+                            batch_unit,
                             rows_completed + 1,
                         )
                         paused_during_sleep = sleep_interruptible(
@@ -1252,13 +1272,13 @@ def run_automation(args: argparse.Namespace) -> int:
                         )
                         if paused_during_sleep:
                             pause_note = (
-                                f"Paused after row {rows_completed} "
+                                f"Paused after {batch_unit} {rows_completed} "
                                 f"({len(completed_codes)} completed reel(s) saved to checkpoint)."
                             )
                             persist_checkpoint("paused")
                             flush_summary("paused", note=pause_note)
                             msg = (
-                                f"⏸️ Paused profile reels for @{username} ({reels_url}) after row {rows_completed} — "
+                                f"⏸️ Paused profile reels for @{username} ({reels_url}) after {batch_unit} {rows_completed} — "
                                 f"{saved_reels} reel(s), {total_saved_media} media downloaded so far. "
                                 "Re-run with the same URL to resume."
                             )
@@ -1268,7 +1288,8 @@ def run_automation(args: argparse.Namespace) -> int:
 
                 row_num = rows_completed + 1
                 log.info(
-                    "Row %d: %d reel(s) (%s)",
+                    "%s %d: %d reel(s) (%s)",
+                    batch_label,
                     row_num,
                     len(current_row),
                     ", ".join(t.code for t in current_row),
@@ -1285,8 +1306,10 @@ def run_automation(args: argparse.Namespace) -> int:
                     )
                     tag_prefix = f"[{tile_tag}] " if tile_tag else ""
                     log.info(
-                        "Row %d, Col %d/%d: %s%s",
+                        "%s %d, %s %d/%d: %s%s",
+                        batch_label,
                         row_num,
+                        slot_label,
                         col_idx,
                         len(current_row),
                         tag_prefix,
@@ -1472,13 +1495,13 @@ def run_automation(args: argparse.Namespace) -> int:
 
                 if pause_state["requested"]:
                     pause_note = (
-                        f"Paused after row {rows_completed} "
+                        f"Paused after {batch_unit} {rows_completed} "
                         f"({len(completed_codes)} completed reel(s) saved to checkpoint)."
                     )
                     persist_checkpoint("paused")
                     flush_summary("paused", note=pause_note)
                     msg = (
-                        f"⏸️ Paused profile reels for @{username} ({reels_url}) after row {rows_completed} — "
+                        f"⏸️ Paused profile reels for @{username} ({reels_url}) after {batch_unit} {rows_completed} — "
                         f"{saved_reels} reel(s), {total_saved_media} media downloaded so far. "
                         "Re-run with the same URL to resume."
                     )
@@ -1507,19 +1530,20 @@ def run_automation(args: argparse.Namespace) -> int:
             persist_checkpoint(status)
 
             elapsed = int(time.monotonic() - started_at)
+            unit_label = "batch(es)" if batch_unit == "batch" else "row(s)"
             if status == "paused":
-                summary = f"Paused @{username} after {rows_completed} row(s)."
+                summary = f"Paused @{username} after {rows_completed} {unit_label}."
             elif failed_codes:
                 summary = (
                     f"⚠️ Profile reels finished with unfinished downloads for @{username} ({reels_url}) — "
                     f"{saved_reels} reel(s), {total_saved_media} media downloaded "
-                    f"(expected {total_expected_media}) across {rows_completed} row(s) in {elapsed}s."
+                    f"(expected {total_expected_media}) across {rows_completed} {unit_label} in {elapsed}s."
                 )
             else:
                 summary = (
                     f"✅ All profile reels downloaded for @{username} ({reels_url}) — "
                     f"{saved_reels} reel(s), {total_saved_media} media downloaded "
-                    f"across {rows_completed} row(s) in {elapsed}s."
+                    f"across {rows_completed} {unit_label} in {elapsed}s."
                 )
             if warnings:
                 summary += f" Warnings: {len(warnings)}."
@@ -1590,6 +1614,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--webhook-url",
         default=None,
         help="Discord webhook URL (overrides IG_DISCORD_WEBHOOK_URL in .env; leave empty to disable).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Optional number of reels per batch (default: one visual grid row).",
     )
     parser.add_argument(
         "--delay-min",

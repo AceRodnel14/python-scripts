@@ -354,3 +354,52 @@ def test_grid_keeps_a_row_together_across_lazy_load(tmp_path):
         lambda: False,
     )
     assert [[item.code for item in row] for row, _ in rows] == [["A", "B"], ["C", "D"]]
+
+
+def test_rebatch_rows_splits_merges_and_respects_pause():
+    def tile(code):
+        return profile_scan.GridTile(code, f"/p/{code}/", 0, 0, 120, 120, True)
+
+    source = [
+        ([tile("A"), tile("B"), tile("C")], ["A", "B", "C"]),
+        ([tile("D"), tile("E"), tile("F")], ["D", "E", "F"]),
+        ([tile("G")], ["G"]),
+    ]
+
+    # None preserves original visual rows verbatim.
+    passthrough = list(profile_scan.rebatch_rows(iter(source), None))
+    assert [[item.code for item in row] for row, _ in passthrough] == [
+        ["A", "B", "C"],
+        ["D", "E", "F"],
+        ["G"],
+    ]
+
+    # Smaller batch size splits visual rows.
+    split = list(profile_scan.rebatch_rows(iter(source), 2))
+    assert [[item.code for item in row] for row, _ in split] == [
+        ["A", "B"],
+        ["C", "D"],
+        ["E", "F"],
+        ["G"],
+    ]
+    assert split[1][1] == ["A", "B", "C", "D", "E", "F"]
+
+    # Larger batch size merges visual rows.
+    merged = list(profile_scan.rebatch_rows(iter(source), 5))
+    assert [[item.code for item in row] for row, _ in merged] == [
+        ["A", "B", "C", "D", "E"],
+        ["F", "G"],
+    ]
+
+    # Pause stops cleanly after the first yielded batch.
+    paused = {"flag": False}
+    yielded = []
+    for batch, _ in profile_scan.rebatch_rows(
+        iter(source), 2, paused=lambda: paused["flag"]
+    ):
+        yielded.append([item.code for item in batch])
+        paused["flag"] = True
+    assert yielded == [["A", "B"]]
+
+    with pytest.raises(ValueError, match="--batch-size"):
+        list(profile_scan.rebatch_rows(iter(source), 0))

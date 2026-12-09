@@ -6,7 +6,7 @@ Playwright automation scripts for Linux / WSL that drive the **Media Downloader*
 - **`ig_select.py`** *(standalone selective TUI)* — Opens a profile in visible Chrome (editable CDP port, default `9225`) with **`+`** / **`✓`** tile selectors, or lets you paste newline-separated post/reel URLs in a **Manual Add** box. Stores selections and per-item download status in a git-ignored JSON file under `chrome_extension_media_downloader/lists/<name>.json`, and downloads pending items in the **same Chrome window** in batches of 5 (`5–30s` between items, `5–10m` between batches).
 - **`ig_select_auto.py`** — Playwright CLI worker behind `ig_select.py` (supports `--mode select-and-download`, `--mode select`, and `--mode download`).
 - **`ig_stories_auto.py`** — Downloads available Instagram stories (from the home tray, a user profile, or a direct `/stories/...` URL), pausing/resuming each slide until `"Date set."` appears.
-- **`ig_posts_auto.py`** — Downloads all posts/media on an Instagram profile (`https://www.instagram.com/<user>/`) row-by-row (supports 3–5+ columns and partial final rows), waiting a randomized 5–30 second delay between posts and a randomized 5–10 whole-minute delay between rows until the last row finishes.
+- **`ig_posts_auto.py`** — Downloads all posts/media on an Instagram profile (`https://www.instagram.com/<user>/`) or Saved collection (`https://www.instagram.com/<user>/saved/all-posts/` or `/<user>/saved/<collection>/<id>/`) row-by-row (or by configurable `--batch-size`), waiting a randomized 5–30 second delay between posts and a randomized 5–10 whole-minute delay between rows/batches until the last row finishes.
 - **`ig_reels_auto.py`** — Downloads all reels on an Instagram profile's Reels tab row-by-row (accepts either `https://www.instagram.com/<user>/`—automatically appending `/reels/`—or `https://www.instagram.com/<user>/reels/`) with the same randomized 5–30s per-reel and 5–10m per-row delays.
 - **`ig_highlights_auto.py`** — Downloads all highlights on an Instagram profile (`https://www.instagram.com/<user>/`, dynamically discovering all highlights via the carousel) or a single highlight (`https://www.instagram.com/stories/highlights/<id>/`), pausing/resuming each slide until `"Date set."` appears.
 
@@ -113,6 +113,7 @@ uv run chrome_extension_media_downloader/ig_auto.py --url https://www.instagram.
 - **Verbose mode**: passes `--verbose` to the child script and splits the terminal 50/50 vertically — live `.log` on the left, live `_summary.txt` on the right.
 - **Silent mode**: shows a single full-width live view of `_summary.txt`.
 - **Copy to Clipboard**: both live panes include a **Copy Log to Clipboard** / **Copy Summary to Clipboard** button at the top for quick troubleshooting.
+- **Download pacing (Posts / Reels)**: open the collapsible **Download pacing** section (or pass `--batch-size`, `--item-delay-min`, `--item-delay-max`, `--delay-min`, `--delay-max` on the CLI) to override items per batch (leave blank to batch by visual grid row), download delay in seconds (default `5–30`), and batch delay in minutes (default `5–10`).
 - For Posts and Reels, choose **Scan as you go** to download each visible row before scrolling. If a grid button is unavailable, the worker opens the permalink in one reusable detail tab and leaves the grid at its current scroll position. **Full scan first** collects the links from the selected grid, unloads the grid, then opens each unfinished permalink to download it. Both launchers and their profile workers accept `--scan-mode as-you-go` (default) or `--scan-mode full-first`.
 - **Pause & Resume (Posts / Reels)**: press `p` (or click **Pause after row**) to finish the current row, save a per-profile checkpoint under `.state/`, and stop cleanly. Re-entering the same URL shows the saved checkpoint and resumes automatically (downloading any new posts at the top, retrying prior failures, and skipping already-downloaded items even if rows shifted); check **Start fresh** to clear and restart.
 - Shortcuts: `p` pauses Posts/Reels after the current row (`SIGUSR1`), `s` stops the running script cleanly (`SIGINT`, flushing `Status: interrupted`), `r` starts a new run once finished, `q` quits.
@@ -150,11 +151,12 @@ uv run chrome_extension_media_downloader/ig_posts_auto.py \
 
 | Flag | Description |
 | :--- | :--- |
-| `--url <URL>` | Target profile URL, e.g. `https://www.instagram.com/<user>/` (overrides `IG_URL` in `.env`) |
-| `--delay-min <min>` | Minimum randomized whole-minute delay between rows (default: `5`) |
-| `--delay-max <min>` | Maximum randomized whole-minute delay between rows (default: `10`) |
-| `--item-delay-min <sec>` | Minimum randomized whole-second delay between posts/reels in a row (default: `5`) |
-| `--item-delay-max <sec>` | Maximum randomized whole-second delay between posts/reels in a row (default: `30`) |
+| `--url <URL>` | Target profile URL (`https://www.instagram.com/<user>/`) or Saved collection URL (`https://www.instagram.com/<user>/saved/all-posts/` or `/<user>/saved/<collection>/<id>/`; overrides `IG_URL` in `.env`) |
+| `--batch-size <N>` | Optional number of posts/reels per batch (default: one visual grid row) |
+| `--delay-min <min>` | Minimum randomized whole-minute delay between rows/batches (default: `5`) |
+| `--delay-max <min>` | Maximum randomized whole-minute delay between rows/batches (default: `10`) |
+| `--item-delay-min <sec>` | Minimum randomized whole-second delay between posts/reels in a row/batch (default: `5`) |
+| `--item-delay-max <sec>` | Maximum randomized whole-second delay between posts/reels in a row/batch (default: `30`) |
 | `--max-rows <N>` | Optional cap on the number of rows to process in this run |
 | `--dry-run` | Walk all rows and log actions without clicking download, sleeping, or posting to Discord |
 | `--webhook-url <URL>` | Override `IG_DISCORD_WEBHOOK_URL` |
@@ -239,7 +241,7 @@ uv run chrome_extension_media_downloader/twitter_auto.py
 uv run chrome_extension_media_downloader/twitter_auto.py --url https://x.com/NASA --max-posts 3
 ```
 
-The interactive launcher reads the same `.env` as `twitter_posts_auto.py`. Enter a target URL and optional limits, choose **Scan source** and **Download**, then select **Start**. The timestamped live log appears on the left and the live summary on the right, including the first and last posts saved in that run. Both follow new output at the bottom and hold their scroll position while you read earlier lines. Turn off **Show live log alongside summary** for a full-width summary. On a profile run, press **p** to pause after the current download, then press **r** to set up another run and start again with the same URL.
+The interactive launcher reads the same `.env` as `twitter_posts_auto.py`. Enter a target URL and optional limits, choose **Scan source** and **Download**, then select **Start**. The live panes match `ig_auto.py`: timestamped (`HH:MM:SS`) live log (`twitter_posts_auto.log`, including browser console/page errors) on the left and live summary (`twitter_posts_auto_summary.txt`, with itemized batch results and a bottom `Summary:` block showing elapsed time, expected vs saved `MATCH`/`MISMATCH`, and issue counts) on the right, both persisted next to the script and overwritten each run. Both panes follow new output at the bottom and hold their scroll position while you read earlier lines. Turn off **Show live log alongside summary** for a full-width summary. On a profile run, press **p** to pause after the current download, then press **r** to set up another run and start again with the same URL. `twitter_posts_auto.py` also accepts `--log-file`, `--summary-file`, and `--verbose`.
 
 The same downloader is available directly from the command line:
 
@@ -255,7 +257,17 @@ uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.c
 
 # Save the attachments in a specific post
 uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/HANDLE/status/POST_ID
+
+# Follow a same-author photo/video thread (walks up to the top post, stops if the author branches)
+uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/HANDLE/status/POST_ID --thread
+
+# Stream and download media from X viewing history (Scan as you go, optional --thread)
+uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/i/history --thread
 ```
+
+For a direct post URL (without `/photo/N` or `/video/N`) or `https://x.com/i/history`, check **Follow self-thread** in `twitter_auto.py` or pass `--thread` on the CLI. The worker walks upward to the topmost contiguous post by the same author, then follows linear same-author continuations downward (skipping text-only replies and ignoring other users' replies). If the author has multiple separate direct replies under a post, thread discovery stops after that post and downloads the linear chain collected so far.
+
+`https://x.com/i/history` runs strictly in **Scan as you go** mode, downloading media posts from any author as it scrolls, saving progress in `.state/x_history.json` (with Pause/Resume and **Start fresh** / `--fresh`), and keeping a link inventory in `.state/x_history_<media_type>.txt`. When `--thread` is enabled on `/i/history`, each unfinished media post is expanded on the reusable detail tab while the History tab holds its scroll position, deduplicating posts that belong to the same thread.
 
 **Posts** is the default scan source. With **Scan as you go**, it processes the visible posts before scrolling. **Media** saves photos from the Photos grid, then opens the Videos view with a full navigation. Choose **Photos only** or **Videos only** to limit which files are saved. In Media mode, each of these choices opens just the matching view.
 
@@ -281,4 +293,4 @@ Chrome opens visibly with a dedicated profile at `~/.mediadownloader-x-chrome-pr
 
 `twitter_posts_auto.py` reads the `.env` file beside the script. Set `X_URL` to omit `--url` and `X_CDP_PORT` to set the debugging port. The profile comes from `X_CHROME_PROFILE_DIR`, then `CHROME_PROFILE_DIR`, then the dedicated X profile path above. When attaching to a browser that is already open, the debugging port selects its profile. Set `EXTENSION_DIR` to use a different unpacked extension folder.
 
-Set `X_DISCORD_WEBHOOK_URL` to receive X download summaries when a run finishes, pauses, or fails. If it is empty, the script uses `DISCORD_WEBHOOK_URL`. CLI flags (`--url`, `--cdp-port`, `--profile-dir`, `--extension-dir`, and `--webhook-url`) override their `.env` values.
+Set `X_DISCORD_WEBHOOK_URL` to receive X download notifications matching the Instagram scripts' format (per-item download failures, warnings, media-count mismatches, unconfirmed attachment counts, plus run pause, completion, and fatal error alerts). If it is empty, the script uses `DISCORD_WEBHOOK_URL`. CLI flags (`--url`, `--cdp-port`, `--profile-dir`, `--extension-dir`, and `--webhook-url`) override their `.env` values.

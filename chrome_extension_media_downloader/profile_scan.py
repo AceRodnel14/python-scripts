@@ -195,6 +195,36 @@ def grid_rows(
         batch = [tile for tile in scroll(seen) if tile.code not in seen]
 
 
+def rebatch_rows(
+    rows: Iterator[tuple[list[GridTile], list[str]]],
+    batch_size: int | None,
+    paused: Callable[[], bool] | None = None,
+) -> Iterator[tuple[list[GridTile], list[str]]]:
+    """Regroup yielded visual rows into fixed-size batches when batch_size is set."""
+    if batch_size is None:
+        yield from rows
+        return
+    if batch_size < 1:
+        raise ValueError(f"--batch-size must be >= 1 (got {batch_size}).")
+    pending_tiles: list[GridTile] = []
+    visible_codes: list[str] = []
+    seen_codes: set[str] = set()
+    for row_tiles, row_visible in rows:
+        for code in row_visible:
+            if code not in seen_codes:
+                seen_codes.add(code)
+                visible_codes.append(code)
+        pending_tiles.extend(row_tiles)
+        while len(pending_tiles) >= batch_size:
+            batch = pending_tiles[:batch_size]
+            pending_tiles = pending_tiles[batch_size:]
+            yield batch, list(visible_codes)
+            if paused is not None and paused():
+                return
+    if pending_tiles and (paused is None or not paused()):
+        yield pending_tiles, list(visible_codes)
+
+
 def sequence(
     items: Iterator[T], mode: str, reset: Callable[[], None], paused: Callable[[], bool]
 ) -> Iterator[T]:

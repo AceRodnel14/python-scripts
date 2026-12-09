@@ -44,6 +44,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import (
     Button,
     Checkbox,
+    Collapsible,
     Footer,
     Header,
     Input,
@@ -133,9 +134,77 @@ ACTIONS: dict[str, ActionSpec] = {
 
 @dataclass(frozen=True)
 class UrlDetection:
-    kind: str  # home | stories | highlight | reels | profile | invalid
+    kind: str  # home | stories | highlight | reels | saved | profile | invalid
     candidates: tuple[str, ...]
     message: str
+
+
+@dataclass(frozen=True)
+class DownloadPacing:
+    batch_size: int | None = None
+    item_delay_min: int = 5
+    item_delay_max: int = 30
+    delay_min: int = 5
+    delay_max: int = 10
+
+    def __post_init__(self) -> None:
+        if self.batch_size is not None and self.batch_size < 1:
+            raise ValueError("Items per batch must be at least 1.")
+        if not 0 <= self.item_delay_min <= self.item_delay_max:
+            raise ValueError(
+                "Download delay must satisfy 0 ≤ minimum ≤ maximum seconds."
+            )
+        if not 0 <= self.delay_min <= self.delay_max:
+            raise ValueError("Batch delay must satisfy 0 ≤ minimum ≤ maximum minutes.")
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> DownloadPacing:
+        return cls(
+            batch_size=args.batch_size,
+            item_delay_min=args.item_delay_min,
+            item_delay_max=args.item_delay_max,
+            delay_min=args.delay_min,
+            delay_max=args.delay_max,
+        )
+
+
+DEFAULT_PACING = DownloadPacing()
+PACING_INPUT_IDS = frozenset(
+    {"batch-size", "item-delay-min", "item-delay-max", "delay-min", "delay-max"}
+)
+
+
+def add_pacing_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Optional items per batch for Posts/Reels (default: one visual grid row).",
+    )
+    parser.add_argument(
+        "--item-delay-min",
+        type=int,
+        default=DEFAULT_PACING.item_delay_min,
+        help=f"Minimum seconds between download attempts (default: {DEFAULT_PACING.item_delay_min}).",
+    )
+    parser.add_argument(
+        "--item-delay-max",
+        type=int,
+        default=DEFAULT_PACING.item_delay_max,
+        help=f"Maximum seconds between download attempts (default: {DEFAULT_PACING.item_delay_max}).",
+    )
+    parser.add_argument(
+        "--delay-min",
+        type=int,
+        default=DEFAULT_PACING.delay_min,
+        help=f"Minimum minutes between rows/batches (default: {DEFAULT_PACING.delay_min}).",
+    )
+    parser.add_argument(
+        "--delay-max",
+        type=int,
+        default=DEFAULT_PACING.delay_max,
+        help=f"Maximum minutes between rows/batches (default: {DEFAULT_PACING.delay_max}).",
+    )
 
 
 def resolve_effective_url(url: str) -> str:
@@ -153,6 +222,53 @@ def is_at_scroll_end(widget: Any, *, tolerance: float = 2.0) -> bool:
         return True
     scroll_y = float(getattr(widget, "scroll_y", 0))
     return scroll_y >= max_y - tolerance
+
+
+class StickyScroll:
+    """Track sticky-bottom following for a Textual scrollable widget.
+
+    Keeps the pane pinned to the bottom across rapid polls, wrapped lines, and
+    multi-pass Static relayouts while respecting manual scroll-up and resuming
+    when scrolled back to the bottom.
+    """
+
+    def __init__(self, *, tolerance: float = 2.0) -> None:
+        self.tolerance = tolerance
+        self._pending_token = 0
+
+    def reset(self) -> None:
+        self._pending_token = 0
+
+    def should_follow(self, widget: Any) -> bool:
+        return self._pending_token > 0 or is_at_scroll_end(
+            widget, tolerance=self.tolerance
+        )
+
+    def scroll_if_following(self, app: App[Any], widget: Any, follow: bool) -> None:
+        if not follow:
+            return
+        self._pending_token += 1
+        token = self._pending_token
+        widget.scroll_end(animate=False, immediate=True, x_axis=False)
+
+        def _finish() -> None:
+            widget.scroll_end(animate=False, immediate=True, x_axis=False)
+            if self._pending_token == token:
+                self._pending_token = 0
+
+        def _after_refresh() -> None:
+            widget.scroll_end(animate=False, immediate=True, x_axis=False)
+            pending_layout = (
+                not getattr(widget, "_size_known", True)
+                or bool(getattr(widget, "_deferred_renders", None))
+                or not is_at_scroll_end(widget, tolerance=0.0)
+            )
+            if pending_layout:
+                app.call_after_refresh(_finish)
+            elif self._pending_token == token:
+                self._pending_token = 0
+
+        app.call_after_refresh(_after_refresh)
 
 
 def copy_text_to_system_clipboard(text: str) -> bool:
@@ -189,7 +305,7 @@ def detect_url_actions(url: str) -> UrlDetection:
         return UrlDetection(
             kind="invalid",
             candidates=(),
-            message="Enter an Instagram URL (home, profile, /reels/, /stories/, or /stories/highlights/<id>/).",
+            message="Enter an Instagram URL (home, profile, /reels/, /saved/..., /stories/, or /stories/highlights/<id>/).",
         )
     parsed = urllib.parse.urlsplit(raw)
     host = parsed.netloc.lower()
@@ -232,6 +348,17 @@ def detect_url_actions(url: str) -> UrlDetection:
             message="Incomplete /stories/ URL.",
         )
     if (
+        len(parts) >= 3
+        and parts[0].lower() not in RESERVED_PATHS
+        and parts[1].lower() == "saved"
+    ):
+        saved_label = "/".join(parts[2:])
+        return UrlDetection(
+            kind="saved",
+            candidates=("posts",),
+            message=f"Detected Saved collection (@{parts[0]} / {saved_label}) — will run ig_posts_auto.py.",
+        )
+    if (
         len(parts) == 2
         and parts[0].lower() not in RESERVED_PATHS
         and parts[1].lower() == "reels"
@@ -250,7 +377,7 @@ def detect_url_actions(url: str) -> UrlDetection:
     return UrlDetection(
         kind="invalid",
         candidates=(),
-        message="Unsupported Instagram URL shape. Use home, profile, /reels/, /stories/, or /stories/highlights/<id>/.",
+        message="Unsupported Instagram URL shape. Use home, profile, /reels/, /saved/..., /stories/, or /stories/highlights/<id>/.",
     )
 
 
@@ -287,17 +414,40 @@ def extract_username_for_checkpoint(url: str) -> str | None:
     return None
 
 
+def extract_saved_key_for_checkpoint(url: str) -> tuple[str, str] | None:
+    """Return (username, saved_collection_key) for an Instagram /<user>/saved/<...> URL."""
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    if "instagram.com" not in parsed.netloc.lower():
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if (
+        len(parts) >= 3
+        and parts[0].lower() not in RESERVED_PATHS
+        and parts[1].lower() == "saved"
+    ):
+        return parts[0], "/".join(parts[2:])
+    return None
+
+
 def inspect_checkpoint(
     action_key: str | None, url: str, state_dir: Path = DEFAULT_STATE_DIR
 ) -> dict[str, Any] | None:
     """Return checkpoint metadata if a saved pause/resume checkpoint exists."""
     if action_key not in PAUSABLE_ACTIONS:
         return None
-    username = extract_username_for_checkpoint(url)
-    if not username:
-        return None
-    safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", username.lower())
-    cp_path = state_dir / f"{action_key}_{safe_user}.json"
+    saved_target = (
+        extract_saved_key_for_checkpoint(url) if action_key == "posts" else None
+    )
+    if saved_target is not None:
+        safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", saved_target[0].lower())
+        safe_saved = re.sub(r"[^a-zA-Z0-9._-]", "_", saved_target[1].lower())
+        cp_path = state_dir / f"saved_{safe_user}_{safe_saved}.json"
+    else:
+        username = extract_username_for_checkpoint(url)
+        if not username:
+            return None
+        safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", username.lower())
+        cp_path = state_dir / f"{action_key}_{safe_user}.json"
     if not cp_path.is_file():
         return None
     try:
@@ -319,6 +469,7 @@ def build_child_command(
     fresh: bool = False,
     reload_extension: bool = False,
     scan_mode: str = "as-you-go",
+    pacing: DownloadPacing = DEFAULT_PACING,
 ) -> list[str]:
     """Build the `uv run` command for the selected ig_*_auto.py script."""
     cmd = [
@@ -332,6 +483,16 @@ def build_child_command(
     ]
     if action.key in PAUSABLE_ACTIONS:
         cmd.extend(("--scan-mode", scan_mode))
+        if pacing.batch_size is not None:
+            cmd.extend(("--batch-size", str(pacing.batch_size)))
+        if pacing.item_delay_min != DEFAULT_PACING.item_delay_min:
+            cmd.extend(("--item-delay-min", str(pacing.item_delay_min)))
+        if pacing.item_delay_max != DEFAULT_PACING.item_delay_max:
+            cmd.extend(("--item-delay-max", str(pacing.item_delay_max)))
+        if pacing.delay_min != DEFAULT_PACING.delay_min:
+            cmd.extend(("--delay-min", str(pacing.delay_min)))
+        if pacing.delay_max != DEFAULT_PACING.delay_max:
+            cmd.extend(("--delay-max", str(pacing.delay_max)))
     if reload_extension:
         cmd.append("--reload-chrome-extension")
     if verbose:
@@ -376,6 +537,17 @@ class IgAutoApp(App[int]):
         color: $warning;
     }
     #action-group {
+        height: auto;
+        margin-bottom: 1;
+    }
+    .pacing-range {
+        height: auto;
+    }
+    .pacing-range Input {
+        width: 1fr;
+    }
+    #pacing-error {
+        color: $error;
         height: auto;
         margin-bottom: 1;
     }
@@ -459,6 +631,7 @@ class IgAutoApp(App[int]):
         initial_url: str = "",
         reload_extension: bool = False,
         scan_mode: str = "as-you-go",
+        pacing: DownloadPacing = DEFAULT_PACING,
         env_file: Path = DEFAULT_ENV_FILE,
         state_dir: Path = DEFAULT_STATE_DIR,
     ) -> None:
@@ -467,6 +640,7 @@ class IgAutoApp(App[int]):
         self.env_file = env_file
         self.state_dir = state_dir
         self.scan_mode = scan_mode
+        self.initial_pacing = pacing
         self.pause_requested: bool = False
         self.env_values = load_dotenv_dict(env_file)
         self.initial_url = (
@@ -494,6 +668,8 @@ class IgAutoApp(App[int]):
         self.log_text_chunks: list[str] = []
         self.last_summary_text: str = ""
         self.exit_code: int = 0
+        self._log_tail = StickyScroll()
+        self._summary_tail = StickyScroll()
 
     def compose(self) -> ComposeResult:
         webhook_set = bool(
@@ -557,6 +733,41 @@ class IgAutoApp(App[int]):
                 allow_blank=False,
                 id="scan-mode",
             )
+            with Collapsible(title="Download pacing", collapsed=True, id="pacing"):
+                yield Label("Items per batch (blank = visual grid row)")
+                yield Input(
+                    str(self.initial_pacing.batch_size)
+                    if self.initial_pacing.batch_size is not None
+                    else "",
+                    placeholder="Visual grid row",
+                    type="integer",
+                    id="batch-size",
+                )
+                yield Label("Download delay in seconds (min / max)")
+                with Horizontal(classes="pacing-range"):
+                    yield Input(
+                        str(self.initial_pacing.item_delay_min),
+                        type="integer",
+                        id="item-delay-min",
+                    )
+                    yield Input(
+                        str(self.initial_pacing.item_delay_max),
+                        type="integer",
+                        id="item-delay-max",
+                    )
+                yield Label("Batch delay in minutes (min / max)")
+                with Horizontal(classes="pacing-range"):
+                    yield Input(
+                        str(self.initial_pacing.delay_min),
+                        type="integer",
+                        id="delay-min",
+                    )
+                    yield Input(
+                        str(self.initial_pacing.delay_max),
+                        type="integer",
+                        id="delay-max",
+                    )
+            yield Static("", id="pacing-error", classes="hidden", markup=False)
             yield Label("Output mode", classes="section-title")
             with Horizontal(id="mode-row"):
                 with RadioSet(id="mode-set"):
@@ -606,6 +817,7 @@ class IgAutoApp(App[int]):
                         highlight=False,
                         markup=False,
                         wrap=True,
+                        min_width=1,
                         auto_scroll=False,
                     )
                 with Vertical(id="summary-pane", classes="pane-box"):
@@ -656,14 +868,55 @@ class IgAutoApp(App[int]):
         else:
             self.selected_action_key = None
 
-        start_btn = self.query_one("#start-btn", Button)
-        start_btn.disabled = self.selected_action_key is None
         self._refresh_checkpoint_banner(effective_url)
 
-    def _refresh_checkpoint_banner(self, effective_url: str) -> None:
-        self.query_one("#scan-mode").set_class(
-            self.selected_action_key not in PAUSABLE_ACTIONS, "hidden"
+    def _read_pacing(self) -> DownloadPacing:
+        raw_batch = self.query_one("#batch-size", Input).value.strip()
+        try:
+            batch_size = int(raw_batch) if raw_batch else None
+        except ValueError as err:
+            raise ValueError(
+                "Enter whole numbers for the download pacing settings."
+            ) from err
+        values: dict[str, int | None] = {"batch_size": batch_size}
+        for name in ("item_delay_min", "item_delay_max", "delay_min", "delay_max"):
+            option = name.replace("_", "-")
+            raw = self.query_one(f"#{option}", Input).value.strip()
+            default = getattr(DEFAULT_PACING, name)
+            try:
+                values[name] = int(raw) if raw else default
+            except ValueError as err:
+                raise ValueError(
+                    "Enter whole numbers for the download pacing settings."
+                ) from err
+        return DownloadPacing(
+            batch_size=values["batch_size"],
+            item_delay_min=int(values["item_delay_min"]),  # type: ignore[arg-type]
+            item_delay_max=int(values["item_delay_max"]),  # type: ignore[arg-type]
+            delay_min=int(values["delay_min"]),  # type: ignore[arg-type]
+            delay_max=int(values["delay_max"]),  # type: ignore[arg-type]
         )
+
+    def _refresh_pacing_validation(self) -> None:
+        is_pausable = self.selected_action_key in PAUSABLE_ACTIONS
+        error_widget = self.query_one("#pacing-error", Static)
+        pacing_error = ""
+        if is_pausable:
+            try:
+                self._read_pacing()
+            except ValueError as err:
+                pacing_error = str(err)
+        error_widget.update(pacing_error)
+        error_widget.set_class(not pacing_error, "hidden")
+        self.query_one("#start-btn", Button).disabled = (
+            self.selected_action_key is None or bool(pacing_error)
+        )
+
+    def _refresh_checkpoint_banner(self, effective_url: str) -> None:
+        is_pausable = self.selected_action_key in PAUSABLE_ACTIONS
+        self.query_one("#scan-mode").set_class(not is_pausable, "hidden")
+        self.query_one("#pacing").set_class(not is_pausable, "hidden")
+        self._refresh_pacing_validation()
         cp = inspect_checkpoint(
             self.selected_action_key, effective_url, state_dir=self.state_dir
         )
@@ -692,6 +945,8 @@ class IgAutoApp(App[int]):
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "url-input":
             self._refresh_detection(event.value)
+        elif event.input.id in PACING_INPUT_IDS:
+            self._refresh_pacing_validation()
 
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         if event.radio_set.id == "action-set" and event.pressed.id:
@@ -737,6 +992,13 @@ class IgAutoApp(App[int]):
             return
 
         action = ACTIONS[self.selected_action_key]
+        pacing = DEFAULT_PACING
+        if action.key in PAUSABLE_ACTIONS:
+            try:
+                pacing = self._read_pacing()
+            except ValueError:
+                self._refresh_pacing_validation()
+                return
         mode_set = self.query_one("#mode-set", RadioSet)
         verbose = (
             mode_set.pressed_button is not None
@@ -753,6 +1015,8 @@ class IgAutoApp(App[int]):
         self.log_offset = 0
         self.log_text_chunks = []
         self.last_summary_text = ""
+        self._log_tail.reset()
+        self._summary_tail.reset()
 
         # Switch views and configure split vs single pane
         self.query_one("#setup-view").add_class("hidden")
@@ -773,6 +1037,11 @@ class IgAutoApp(App[int]):
         )
         pause_btn = self.query_one("#pause-btn", Button)
         is_pausable = action.key in PAUSABLE_ACTIONS and hasattr(signal, "SIGUSR1")
+        pause_btn.label = (
+            "Pause after batch (p)"
+            if pacing.batch_size is not None
+            else "Pause after row (p)"
+        )
         pause_btn.set_class(not is_pausable, "hidden")
         pause_btn.disabled = not is_pausable
         self.query_one("#stop-btn", Button).disabled = False
@@ -787,6 +1056,7 @@ class IgAutoApp(App[int]):
             fresh=fresh,
             reload_extension=self.reload_extension,
             scan_mode=str(self.query_one("#scan-mode", Select).value),
+            pacing=pacing,
         )
         mode_label = "verbose" if verbose else "silent"
         dry_label = " [dry-run]" if dry_run else ""
@@ -904,14 +1174,12 @@ class IgAutoApp(App[int]):
                         if chunk:
                             self.log_text_chunks.append(chunk)
                             log_stream = self.query_one("#log-stream", RichLog)
-                            should_scroll = is_at_scroll_end(log_stream)
+                            should_scroll = self._log_tail.should_follow(log_stream)
                             for line in chunk.splitlines():
                                 log_stream.write(line, scroll_end=False)
-                            if should_scroll:
-                                log_stream.scroll_end(animate=False)
-                                self.call_after_refresh(
-                                    log_stream.scroll_end, animate=False
-                                )
+                            self._log_tail.scroll_if_following(
+                                self, log_stream, should_scroll
+                            )
             except OSError:
                 pass
 
@@ -924,13 +1192,12 @@ class IgAutoApp(App[int]):
                         summary_scroll = self.query_one(
                             "#summary-scroll", VerticalScroll
                         )
-                        should_scroll = is_at_scroll_end(summary_scroll)
+                        should_scroll = self._summary_tail.should_follow(summary_scroll)
                         self.last_summary_text = text
                         self.query_one("#summary-content", Static).update(text)
-                        if should_scroll:
-                            self.call_after_refresh(
-                                summary_scroll.scroll_end, animate=False
-                            )
+                        self._summary_tail.scroll_if_following(
+                            self, summary_scroll, should_scroll
+                        )
             except OSError:
                 pass
 
@@ -1041,6 +1308,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="check Instagram sign-in in Chrome and exit",
     )
     profile_scan.add_scan_mode(parser)
+    add_pacing_arguments(parser)
     add_reload_argument(parser)
     return parser
 
@@ -1056,11 +1324,16 @@ def main(argv: list[str] | None = None) -> int:
         return launch_login_check(
             "ig", args.env_file, reload_extension=args.reload_chrome_extension
         )
+    try:
+        pacing = DownloadPacing.from_args(args)
+    except ValueError as err:
+        parser.error(str(err))
     app = IgAutoApp(
         reload_extension=args.reload_chrome_extension,
         initial_url=args.url,
         env_file=args.env_file,
         scan_mode=args.scan_mode,
+        pacing=pacing,
     )
     result = app.run()
     return int(result) if isinstance(result, int) else 0

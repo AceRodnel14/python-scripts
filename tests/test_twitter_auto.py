@@ -1018,3 +1018,549 @@ def test_x_logs_attachment_and_full_scan_post_totals(
     summary_text = summary_path.read_text(encoding="utf-8")
     assert "Posts attempted: 2 of 2\n" in summary_text
     assert "Completed posts skipped: 1\n" in summary_text
+
+
+def test_x_configure_logging_matches_ig_format_and_captures_browser_logs(
+    tmp_path: Path,
+) -> None:
+    import logging
+    import re
+
+    log_file = tmp_path / "twitter_posts_auto.log"
+    root = logging.getLogger()
+    old_root_handlers = list(root.handlers)
+    old_root_level = root.level
+    old_browser_handlers = list(twitter_posts_auto.browser_log.handlers)
+    try:
+        twitter_posts_auto.configure_logging(
+            log_file, verbose=False, console=False, append=False
+        )
+        logging.info("Saved https://x.com/demo/status/1 (Saved 1 of 1 files.)")
+        twitter_posts_auto.browser_log.info("[console.log] [mediadownloader] ready")
+        for handler in root.handlers:
+            handler.flush()
+
+        lines = log_file.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 2
+        assert re.match(r"^\d{2}:\d{2}:\d{2} INFO Saved https://x\.com/", lines[0])
+        assert re.match(
+            r"^\d{2}:\d{2}:\d{2} INFO \[console\.log\] \[mediadownloader\] ready$",
+            lines[1],
+        )
+
+        # Append mode preserves existing content (used by twitter_auto TUI).
+        twitter_posts_auto.configure_logging(
+            log_file, verbose=True, console=False, append=True
+        )
+        logging.info("Second line")
+        for handler in root.handlers:
+            handler.flush()
+        appended = log_file.read_text(encoding="utf-8").splitlines()
+        assert len(appended) == 3
+        assert appended[-1].endswith("INFO Second line")
+    finally:
+        for handler in list(root.handlers):
+            handler.close()
+        root.handlers[:] = old_root_handlers
+        root.setLevel(old_root_level)
+        twitter_posts_auto.browser_log.handlers[:] = old_browser_handlers
+
+
+def test_x_summary_includes_ig_style_bottom_summary(tmp_path: Path) -> None:
+    summary_path = tmp_path / "twitter_posts_auto_summary.txt"
+    progress = twitter_posts_auto.RunProgress(
+        "https://x.com/demo", summary_path, batch_size=5
+    )
+    progress.attempted = 6
+    progress.saved = 12
+    progress.expected = 12
+    progress.warnings = 1
+    progress.record("- Batch 2, Post 1: https://x.com/demo/status/6 media: 2/2")
+    progress.update("Running", "Waiting 10s before the next download.")
+
+    text = summary_path.read_text(encoding="utf-8")
+    assert "Summary:\n" in text
+    assert "  Status: running (elapsed: " in text
+    assert (
+        "  Downloaded: 6 posts, 12 media files (expected 12 — MATCH) across 2 batches"
+        in text
+    )
+    assert "  Issues: 1 warning, 0 errors, 0 mismatches" in text
+    assert "  Note: Waiting 10s before the next download." in text
+    assert not progress.finalized
+
+    progress.update("Finished", progress.counts())
+    assert progress.finalized
+
+
+def test_x_launcher_matches_ig_layout_and_handles_rapid_wrapped_polls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(twitter_auto.ig_auto, "load_dotenv_dict", lambda _path: {})
+    app = twitter_auto.TwitterAutoApp(tmp_path, initial_url="https://x.com/NASA")
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 16)) as pilot:
+            assert (
+                app.query_one("#log-pane").border_title
+                == "Live Log — twitter_posts_auto.log"
+            )
+            assert (
+                app.query_one("#summary-pane").border_title
+                == "Live Summary — twitter_posts_auto_summary.txt"
+            )
+            log = app.query_one("#log-stream", RichLog)
+            summary = app.query_one("#summary-scroll", VerticalScroll)
+            assert log.max_lines is None
+            assert app.query_one("#copy-log", Button).has_class("copy-btn")
+            assert app.query_one("#copy-summary", Button).has_class("copy-btn")
+
+            app.query_one("#setup-view").add_class("hidden")
+            app.query_one("#run-view").remove_class("hidden")
+            app.proc = MagicMock(returncode=None)
+            try:
+                # Rapid consecutive polls with wrapped lines before any pause.
+                summary_lines: list[str] = []
+                for batch in range(6):
+                    with app.log_file.open("a", encoding="utf-8") as output:
+                        output.writelines(
+                            f"12:00:0{batch} INFO Saved https://x.com/NASA/status/{batch}{i} "
+                            + ("x" * 60)
+                            + "\n"
+                            for i in range(6)
+                        )
+                    summary_lines.extend(
+                        f"- Batch {batch + 1}, Post {i + 1}: https://x.com/NASA/status/{batch}{i} media: 2/2"
+                        for i in range(6)
+                    )
+                    app.summary_file.write_text(
+                        "\n".join(summary_lines)
+                        + "\n\nSummary:\n  Status: running (elapsed: 5s)\n",
+                        encoding="utf-8",
+                    )
+                    app._poll_run()
+
+                await pilot.pause()
+                await pilot.pause()
+                await pilot.pause()
+                assert log.max_scroll_y > 0 and summary.max_scroll_y > 0
+                assert log.scroll_y == log.max_scroll_y
+                assert summary.scroll_y == summary.max_scroll_y
+            finally:
+                app.proc = None
+
+    asyncio.run(scenario())
+
+
+def test_x_discord_notifications_cover_item_failures_warnings_and_run_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    worker = twitter_posts_auto
+    sent: list[tuple[str, str, str]] = []
+
+    def fake_send_discord(
+        webhook_url: str | None,
+        message: str,
+        dry_run: bool = False,
+        *,
+        user_agent: str = "ig-posts-auto/1.0",
+    ) -> bool:
+        assert not dry_run
+        sent.append((webhook_url or "", message, user_agent))
+        return True
+
+    monkeypatch.setattr(worker.media_downloader, "send_discord", fake_send_discord)
+
+    profile = "https://x.com/demo"
+    post_fail = f"{profile}/status/301"
+    post_warn = f"{profile}/status/302"
+    post_err = f"{profile}/status/303"
+    page = MagicMock(url=profile)
+    article = MagicMock()
+    article.locator.return_value.first.is_visible.return_value = True
+
+    def open_target(_page, url, *_args):
+        if url == post_err:
+            raise RuntimeError("Post failed to load")
+        page.url = url
+
+    def inventory(_button, post, _timeout):
+        return [worker.Attachment(0, "photo", f"{post}/photo/1")]
+
+    def click_download(_page, _button, _timeout):
+        if page.url == post_fail:
+            return worker.DownloadResult(0, 1, "Only 0 of 1 files saved.")
+        if page.url == f"{post_fail}/photo/1":
+            return worker.DownloadResult(0, 1, "Download failed: network error.")
+        if page.url == post_warn:
+            return worker.DownloadResult(1, 1, "Saved file. Date not set: no exiftool.")
+        return worker.DownloadResult(1, 1, "Saved file. Date set.")
+
+    monkeypatch.setattr(worker, "open_target", open_target)
+    monkeypatch.setattr(worker, "post_article", MagicMock(return_value=article))
+    monkeypatch.setattr(worker, "resolved_attachments", inventory)
+    monkeypatch.setattr(worker, "click_download", click_download)
+
+    args = Namespace(
+        url=profile,
+        pacing=worker.DownloadPacing(5, 0, 0, 0, 0),
+        timeout=5,
+        login_timeout=5,
+        limit=None,
+        max_posts=None,
+        setup_only=False,
+        webhook_url="https://discord.example/webhook",
+    )
+    progress = worker.RunProgress(profile, tmp_path / "summary.txt")
+    targets = [worker.PostTarget(url) for url in (post_fail, post_warn, post_err)]
+
+    rc = worker.download_posts(
+        page, iter(targets), args, lambda: False, progress=progress
+    )
+    assert rc == 1
+    assert all(ua == "twitter-posts-auto/1.0" for _, _, ua in sent)
+    messages = [msg for _, msg, _ in sent]
+    assert any(
+        msg.startswith(f"❌ Download failed on {post_fail}/photo/1:")
+        for msg in messages
+    )
+    assert any(
+        msg.startswith(f"⚠️ Downloaded with warning on {post_warn}:") for msg in messages
+    )
+    assert any(
+        msg.startswith(f"❌ Could not download {post_err}: Post failed to load")
+        for msg in messages
+    )
+    assert messages[-1].startswith(
+        f"⚠️ X media download finished with unfinished downloads for @demo ({profile})"
+    )
+    assert "Warnings: 1." in messages[-1]
+    assert "Errors: 2." in messages[-1]
+
+
+def test_x_format_run_notification_matches_ig_emojis() -> None:
+    profile = "https://x.com/NASA"
+    progress = twitter_posts_auto.RunProgress(profile, batch_size=5)
+    progress.attempted = 3
+    progress.saved = 7
+    progress.expected = 7
+
+    ok_msg = twitter_posts_auto.format_run_notification("finished", profile, progress)
+    assert ok_msg.startswith(f"✅ All X media downloaded for @NASA ({profile})")
+    assert "3 post(s), 7 media downloaded across 1 batch" in ok_msg
+
+    paused_msg = twitter_posts_auto.format_run_notification("paused", profile, progress)
+    assert paused_msg.startswith(f"⏸️ Paused X media download for @NASA ({profile})")
+    assert "Re-run with the same URL to resume." in paused_msg
+
+
+def test_x_thread_parser_finds_root_ignores_fan_replies_and_detects_branches() -> None:
+    cell = twitter_posts_auto.ThreadCell
+    # Ancestor chain has another user's post (10) above two contiguous author posts (11, 12) above focal (13).
+    cells = [
+        cell("post", "10", "someone_else", connects_below=True),
+        cell("post", "11", "demo", connects_below=True),
+        cell("post", "12", "demo", connects_below=True),
+        cell("post", "13", "demo", is_main=True),
+        # Cluster 1: linear continuation 14 -> 15 by author
+        cell("post", "14", "demo", connects_below=True),
+        cell("post", "15", "demo", connects_above=True),
+        # Cluster 2: fan reply 20 with author replying to the fan (21) -> must be ignored!
+        cell("post", "20", "fan_user", connects_below=True),
+        cell("post", "21", "demo", connects_above=True),
+        # Stop marker ("Discover more"): later author post 99 must be ignored!
+        cell("stop"),
+        cell("post", "99", "demo"),
+    ]
+    top = twitter_posts_auto.topmost_same_author_ancestor(cells, "13", "demo")
+    assert top is not None and top.post_id == "11"
+
+    clusters, reached_stop = twitter_posts_auto.direct_same_author_reply_clusters(
+        cells, "13", "demo"
+    )
+    assert reached_stop is True
+    assert len(clusters) == 1
+    assert [c.post_id for c in clusters[0]] == ["14", "15"]
+
+    # Two separate unlinked author reply clusters below focal post 13 -> branch detected.
+    branching = [
+        cell("post", "13", "demo", is_main=True),
+        cell("post", "14", "demo"),
+        cell("separator"),
+        cell("post", "15", "demo"),
+    ]
+    branch_clusters, _ = twitter_posts_auto.direct_same_author_reply_clusters(
+        branching, "13", "demo"
+    )
+    assert len(branch_clusters) == 2
+    assert [c[0].post_id for c in branch_clusters] == ["14", "15"]
+
+
+def test_x_discover_self_thread_walks_up_skips_text_and_stops_on_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = twitter_posts_auto
+    cell = worker.ThreadCell
+    base = "https://x.com/demo/status"
+
+    # Thread structure:
+    # 100 (photo) -> 101 (text-only) -> 102 (photo) -> branches into 103 and 104 by @demo
+    # Plus fan reply 200 -> @demo reply 201 under 100 (must NOT count as branch).
+    pages_by_url = {
+        f"{base}/101": [
+            cell(
+                "post",
+                "100",
+                "demo",
+                media=(f"{base}/100/photo/1",),
+                kinds=("photo",),
+                connects_below=True,
+            ),
+            cell("post", "101", "demo", is_main=True),
+            cell(
+                "post", "102", "demo", media=(f"{base}/102/photo/1",), kinds=("photo",)
+            ),
+            cell("stop"),
+        ],
+        f"{base}/100": [
+            cell(
+                "post",
+                "100",
+                "demo",
+                is_main=True,
+                media=(f"{base}/100/photo/1",),
+                kinds=("photo",),
+            ),
+            cell("post", "101", "demo"),
+            cell("post", "200", "fan", connects_below=True),
+            cell("post", "201", "demo", connects_above=True),
+            cell("stop"),
+        ],
+        f"{base}/102": [
+            cell("post", "101", "demo", connects_below=True),
+            cell(
+                "post",
+                "102",
+                "demo",
+                is_main=True,
+                media=(f"{base}/102/photo/1",),
+                kinds=("photo",),
+            ),
+            cell(
+                "post", "103", "demo", media=(f"{base}/103/photo/1",), kinds=("photo",)
+            ),
+            cell("separator"),
+            cell(
+                "post", "104", "demo", media=(f"{base}/104/photo/1",), kinds=("photo",)
+            ),
+            cell("stop"),
+        ],
+    }
+
+    page = MagicMock(url="about:blank")
+    page.evaluate.return_value = 0
+
+    def fake_open(_page, url, *_args):
+        page.url = url
+
+    monkeypatch.setattr(worker, "open_target", fake_open)
+    monkeypatch.setattr(
+        worker, "read_conversation_cells", lambda _page: pages_by_url[page.url]
+    )
+
+    args = Namespace(
+        media_type="both",
+        timeout=5,
+        login_timeout=5,
+        max_posts=None,
+    )
+    progress = worker.RunProgress(f"{base}/101", tmp_path / "summary.txt")
+
+    targets = worker.discover_self_thread(
+        page, f"{base}/101", args, lambda: False, progress
+    )
+    assert [t.url for t in targets] == [f"{base}/100", f"{base}/102"]
+    assert progress.total_posts == 2
+
+
+def test_x_launcher_follow_thread_checkbox_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(twitter_auto.ig_auto, "load_dotenv_dict", lambda _path: {})
+    app = twitter_auto.TwitterAutoApp(tmp_path, initial_url="https://x.com/NASA")
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 40)) as pilot:
+            thread_cb = app.query_one("#follow-thread", Checkbox)
+            url_input = app.query_one("#url-input", Input)
+            # Disabled for profile URLs.
+            assert thread_cb.disabled
+            assert "--thread" not in app._read_setup()[1]
+
+            # Enabled for direct post URLs.
+            url_input.value = "https://x.com/NASA/status/101"
+            await pilot.pause()
+            assert not thread_cb.disabled
+            thread_cb.value = True
+            await pilot.pause()
+            assert "--thread" in app._read_setup()[1]
+
+            # Disabled for single-attachment URLs (/photo/1).
+            url_input.value = "https://x.com/NASA/status/101/photo/1"
+            await pilot.pause()
+            assert thread_cb.disabled
+            assert "--thread" not in app._read_setup()[1]
+
+    asyncio.run(scenario())
+
+
+def test_x_history_url_normalization_and_multi_author_timeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = twitter_posts_auto
+    assert worker.normalize_target("https://x.com/i/history") == worker.HISTORY_URL
+    assert (
+        worker.normalize_target("https://twitter.com/i/history/") == worker.HISTORY_URL
+    )
+    assert worker.is_history_url("https://x.com/i/history")
+    assert not worker.is_history_url("https://x.com/NASA")
+    assert (
+        worker.format_target_label(worker.HISTORY_URL)
+        == f"X history ({worker.HISTORY_URL})"
+    )
+
+    page = MagicMock()
+    rows = [
+        (
+            "101",
+            ["https://x.com/Alice/status/101/photo/1"],
+            None,
+            "https://x.com/Alice/status/101/photo/1",
+            ["photo"],
+        ),
+        (
+            "102",
+            ["https://x.com/Bob/status/102/video/1"],
+            None,
+            "https://x.com/Bob/status/102/video/1",
+            ["video"],
+        ),
+        (None, [], None, None, []),  # promoted/ad row
+    ]
+    page.locator.return_value.evaluate_all.return_value = rows
+    monkeypatch.setattr(
+        worker, "scroll_batches", lambda _page, read, _pause: iter((read(),))
+    )
+
+    all_posts = list(worker.timeline_posts(page, None, 5, lambda: False))
+    assert [p.url for p in all_posts] == [
+        "https://x.com/Alice/status/101",
+        "https://x.com/Bob/status/102",
+    ]
+    photos_only = list(
+        worker.timeline_posts(page, None, 5, lambda: False, kind="photo")
+    )
+    assert [p.url for p in photos_only] == ["https://x.com/Alice/status/101"]
+
+
+def test_x_history_checkpoint_and_thread_expansion_deduplicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    worker = twitter_posts_auto
+
+    with worker.history_checkpoint(tmp_path) as cp:
+        assert cp.path == tmp_path / "x_history.json"
+        cp.media["101"] = None
+        cp.save()
+
+    with worker.history_checkpoint(tmp_path) as cp:
+        assert cp.is_complete("101", None)
+
+    post_101 = worker.PostTarget("https://x.com/Alice/status/101", kinds=("photo",))
+    post_201 = worker.PostTarget("https://x.com/Bob/status/201", kinds=("photo",))
+    post_202 = worker.PostTarget("https://x.com/Bob/status/202", kinds=("photo",))
+
+    discovered_calls: list[str] = []
+
+    def fake_discover(
+        _page, start_url, _args, _pause, _progress, *, set_total: bool = True
+    ):
+        assert set_total is False
+        discovered_calls.append(start_url)
+        return [post_201, post_202]
+
+    monkeypatch.setattr(worker, "discover_self_thread", fake_discover)
+    inventory = worker.profile_scan.LinkInventory(tmp_path / "x_history_both.txt")
+    progress = worker.RunProgress(worker.HISTORY_URL, tmp_path / "summary.txt")
+    args = Namespace(media_type="both", timeout=5, login_timeout=5, max_posts=None)
+
+    expanded = list(
+        worker.expand_self_threads(
+            iter([post_101, post_202, post_201]),
+            lambda: MagicMock(),
+            args,
+            lambda: False,
+            progress,
+            cp,
+            inventory,
+        )
+    )
+    # 101 was already completed in checkpoint -> no thread lookup; 202 expanded -> [201, 202]; duplicate 201 skipped.
+    assert discovered_calls == [post_202.url]
+    assert [item.url for item in expanded] == [post_101.url, post_201.url, post_202.url]
+    assert (tmp_path / "x_history_both.txt").read_text(
+        encoding="utf-8"
+    ).splitlines() == [
+        post_201.url,
+        post_202.url,
+    ]
+
+
+def test_x_launcher_history_mode_locks_as_you_go_enables_thread_and_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(twitter_auto.ig_auto, "load_dotenv_dict", lambda _path: {})
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader, "DEFAULT_STATE_DIR", tmp_path
+    )
+    history_cp = twitter_posts_auto.history_checkpoint_path()
+    history_cp.write_text(
+        json.dumps({"posts": {}, "media": {"101": None, "102": []}}),
+        encoding="utf-8",
+    )
+    app = twitter_auto.TwitterAutoApp(
+        tmp_path,
+        initial_url="https://x.com/i/history",
+        scan_mode="full-first",
+    )
+
+    async def scenario() -> None:
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause()
+            assert app.query_one("#scan-source", Select).disabled
+            assert app.query_one("#scan-mode", Select).disabled
+            assert app.query_one("#scan-mode", Select).value == "as-you-go"
+            assert app.query_one("#include-reposts", Checkbox).disabled
+            assert not app.query_one("#follow-thread", Checkbox).disabled
+            assert not app.query_one("#checkpoint-controls").has_class("hidden")
+            assert str(app.query_one("#start", Button).label) == "Resume"
+            assert "History progress (both) · 1 completed · 1 to check" in str(
+                app.query_one("#checkpoint-info", Static).render()
+            )
+
+            app.query_one("#follow-thread", Checkbox).value = True
+            app.query_one("#fresh-cb", Checkbox).value = True
+            await pilot.pause()
+            url, flags = app._read_setup()
+            assert url == twitter_posts_auto.HISTORY_URL
+            assert "--thread" in flags
+            assert "--fresh" in flags
+            assert "--scan-mode" not in flags
+
+    asyncio.run(scenario())

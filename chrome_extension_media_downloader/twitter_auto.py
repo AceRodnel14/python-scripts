@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import os
 import signal
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import ClassVar
@@ -67,19 +68,21 @@ class TwitterAutoApp(App[int]):
     #setup-controls Button, #run-controls Button { margin-right: 1; }
     #validation { color: $error; height: auto; }
     #run-view { height: 1fr; padding: 0 1; }
-    #run-status { height: auto; background: $boost; padding: 0 1; }
+    #run-status { height: auto; background: $boost; padding: 0 1; margin-bottom: 1; }
     #panes { height: 1fr; }
     .pane { height: 1fr; width: 1fr; border: round $primary; }
+    .pane-header { height: auto; padding: 0 1; margin-bottom: 1; align: right middle; }
+    .copy-btn { min-width: 18; height: 1; border: none; }
     #log-pane { margin-right: 1; }
-    .pane Button { height: 1; border: none; min-width: 18; dock: top; }
     #log-stream, #summary-scroll { height: 1fr; padding: 0 1; }
     .hidden { display: none; }
     """
 
     def __init__(
         self,
-        output_dir: Path,
+        output_dir: Path = twitter_posts_auto.SCRIPT_DIR,
         *,
+        pause_file: Path | None = None,
         initial_url: str = "",
         reload_extension: bool = False,
         max_posts: int | None = None,
@@ -87,6 +90,7 @@ class TwitterAutoApp(App[int]):
         scan_source: str = "posts",
         media_type: str = "both",
         scan_mode: str = "as-you-go",
+        follow_thread: bool = False,
         pacing: twitter_posts_auto.DownloadPacing = twitter_posts_auto.DEFAULT_PACING,
     ) -> None:
         super().__init__()
@@ -98,16 +102,22 @@ class TwitterAutoApp(App[int]):
         self.initial_scan_source = scan_source
         self.initial_media_type = media_type
         self.initial_scan_mode = scan_mode
+        self.initial_follow_thread = follow_thread
         self.initial_pacing = pacing
         self.log_file = output_dir / "twitter_posts_auto.log"
         self.summary_file = output_dir / "twitter_posts_auto_summary.txt"
-        self.pause_file = output_dir / "pause"
+        self.pause_file = pause_file if pause_file is not None else output_dir / "pause"
         self.proc: asyncio.subprocess.Process | None = None
+        self.active_url = ""
+        self.run_started_at = 0.0
+        self.pause_requested = False
         self.log_offset = 0
         self.summary_text = ""
         self.show_log = True
         self.stopping = False
         self.exit_code = 0
+        self._log_tail = ig_auto.StickyScroll()
+        self._summary_tail = ig_auto.StickyScroll()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -126,9 +136,11 @@ class TwitterAutoApp(App[int]):
                 id="env-info",
                 markup=False,
             )
-            yield Label("X profile, post, photo, or video URL")
+            yield Label("X profile, history (/i/history), post, photo, or video URL")
             yield Input(
-                self.initial_url, placeholder="https://x.com/HANDLE", id="url-input"
+                self.initial_url,
+                placeholder="https://x.com/HANDLE or https://x.com/i/history",
+                id="url-input",
             )
             with Horizontal(id="checkpoint-controls", classes="hidden"):
                 yield Checkbox("Start fresh", id="fresh-cb")
@@ -209,6 +221,11 @@ class TwitterAutoApp(App[int]):
                         id="delay-max",
                     )
             yield Checkbox("Include reposts with media", id="include-reposts")
+            yield Checkbox(
+                "Follow self-thread (start from top, stop on multiple replies)",
+                value=self.initial_follow_thread,
+                id="follow-thread",
+            )
             yield Checkbox("Show live log alongside summary", value=True, id="show-log")
             yield Static("", id="validation", markup=False)
             with Horizontal(id="setup-controls"):
@@ -223,12 +240,27 @@ class TwitterAutoApp(App[int]):
                 yield Button("Quit (q)", id="run-quit")
             with Horizontal(id="panes"):
                 with Vertical(id="log-pane", classes="pane"):
-                    yield Button("Copy Log to Clipboard", id="copy-log")
+                    with Horizontal(classes="pane-header"):
+                        yield Button(
+                            "Copy Log to Clipboard",
+                            id="copy-log",
+                            classes="copy-btn",
+                        )
                     yield RichLog(
-                        id="log-stream", max_lines=2000, wrap=True, auto_scroll=False
+                        id="log-stream",
+                        highlight=False,
+                        markup=False,
+                        wrap=True,
+                        min_width=1,
+                        auto_scroll=False,
                     )
                 with Vertical(id="summary-pane", classes="pane"):
-                    yield Button("Copy Summary to Clipboard", id="copy-summary")
+                    with Horizontal(classes="pane-header"):
+                        yield Button(
+                            "Copy Summary to Clipboard",
+                            id="copy-summary",
+                            classes="copy-btn",
+                        )
                     with VerticalScroll(id="summary-scroll"):
                         yield Static(
                             "Waiting for summary…", id="summary-content", markup=False
@@ -236,8 +268,10 @@ class TwitterAutoApp(App[int]):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.query_one("#log-pane").border_title = "Live Log"
-        self.query_one("#summary-pane").border_title = "Live Summary"
+        self.query_one("#log-pane").border_title = f"Live Log — {self.log_file.name}"
+        self.query_one(
+            "#summary-pane"
+        ).border_title = f"Live Summary — {self.summary_file.name}"
         self.query_one("#url-input", Input).focus()
         self._validate_setup()
         self.set_interval(0.25, self._poll_run)
@@ -260,6 +294,13 @@ class TwitterAutoApp(App[int]):
         media_type = self.query_one("#media-type", Select).value
         if media_type in ("photos", "videos"):
             flags.extend(("--media-type", str(media_type)))
+        is_history = twitter_posts_auto.is_history_url(url)
+        post_match = twitter_posts_auto.POST_PATH.fullmatch(urlsplit(url).path)
+        if is_history or (post_match is not None and post_match[3] is None):
+            if self.query_one("#follow-thread", Checkbox).value:
+                flags.append("--thread")
+        if is_history and self.query_one("#fresh-cb", Checkbox).value:
+            flags.append("--fresh")
         if twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path):
             mode = self.query_one("#scan-mode", Select).value
             if mode == "full-first":
@@ -293,29 +334,51 @@ class TwitterAutoApp(App[int]):
         except ValueError as err:
             message = str(err)
             profile = None
+            post = None
+            is_history = False
         else:
             message = ""
-            profile = twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path)
+            path = urlsplit(url).path
+            profile = twitter_posts_auto.PROFILE_PATH.fullmatch(path)
+            post = twitter_posts_auto.POST_PATH.fullmatch(path)
+            is_history = twitter_posts_auto.HISTORY_PATH.fullmatch(path) is not None
         self.query_one("#validation", Static).update(message)
         source = self.query_one("#scan-source", Select)
         source.disabled = profile is None
-        self.query_one("#scan-mode").disabled = profile is None
+        scan_mode = self.query_one("#scan-mode", Select)
+        if is_history and scan_mode.value != "as-you-go":
+            scan_mode.value = "as-you-go"
+        scan_mode.disabled = profile is None
         self.query_one("#include-reposts", Checkbox).disabled = (
             profile is None or source.value == "media"
         )
-        can_start = self._refresh_checkpoint_controls(profile[1] if profile else None)
+        self.query_one("#follow-thread", Checkbox).disabled = not (
+            is_history or (post is not None and post[3] is None)
+        )
+        can_start = self._refresh_checkpoint_controls(
+            profile[1] if profile else None, is_history=is_history
+        )
         self.query_one("#start", Button).disabled = bool(message) or not can_start
 
-    def _refresh_checkpoint_controls(self, handle: str | None) -> bool:
-        self.query_one("#checkpoint-controls").set_class(handle is None, "hidden")
+    def _refresh_checkpoint_controls(
+        self, handle: str | None, *, is_history: bool = False
+    ) -> bool:
+        has_checkpoint_scope = handle is not None or is_history
+        self.query_one("#checkpoint-controls").set_class(
+            not has_checkpoint_scope, "hidden"
+        )
         start = self.query_one("#start", Button)
-        if handle is None:
+        if not has_checkpoint_scope:
             start.label = "Start"
             return True
 
         fresh = self.query_one("#fresh-cb", Checkbox).value
         info = self.query_one("#checkpoint-info", Static)
-        path = twitter_posts_auto.checkpoint_path(handle)
+        path = (
+            twitter_posts_auto.history_checkpoint_path()
+            if is_history
+            else twitter_posts_auto.checkpoint_path(handle or "")
+        )
         try:
             checkpoint = twitter_posts_auto.read_checkpoint(path)
         except (OSError, RuntimeError):
@@ -326,7 +389,11 @@ class TwitterAutoApp(App[int]):
             return fresh
 
         if checkpoint is None:
-            info.update("No saved progress yet.")
+            info.update(
+                "No saved history progress yet."
+                if is_history
+                else "No saved progress yet."
+            )
         elif fresh:
             info.update(
                 "The previous checkpoint will be backed up when you start over."
@@ -340,8 +407,9 @@ class TwitterAutoApp(App[int]):
                 | checkpoint.completed_kinds.keys()
             )
             completed = sum(checkpoint.is_complete(post_id, kind) for post_id in ids)
+            scope_label = "History progress" if is_history else "Account history"
             info.update(
-                f"Account history ({media_type}) · {completed} completed · {len(ids) - completed} to check"
+                f"{scope_label} ({media_type}) · {completed} completed · {len(ids) - completed} to check"
             )
         start.label = (
             "Start fresh"
@@ -364,29 +432,42 @@ class TwitterAutoApp(App[int]):
             self._validate_setup()
 
     def _command(self, url: str, flags: list[str]) -> list[str]:
-        return [
+        cmd = [
             "uv",
             "run",
             str(Path(twitter_posts_auto.__file__).resolve()),
             "--url",
             url,
+            "--log-file",
+            str(self.log_file),
             "--summary-file",
             str(self.summary_file),
             "--pause-file",
             str(self.pause_file),
-            *flags,
+            "--no-console-log",
         ]
+        if self.show_log:
+            cmd.append("--verbose")
+        cmd.extend(flags)
+        return cmd
 
     async def _start_run(self) -> None:
         if self.proc is not None or self.query_one("#start", Button).disabled:
             return
         url, flags = self._read_setup()
         self.show_log = self.query_one("#show-log", Checkbox).value
+        self.active_url = url
+        self.run_started_at = time.monotonic()
+        self.pause_requested = False
         self.log_offset = 0
         self.summary_text = ""
         self.stopping = False
-        is_profile = (
+        self._log_tail.reset()
+        self._summary_tail.reset()
+        is_pausable = (
             twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path) is not None
+            or twitter_posts_auto.is_history_url(url)
+            or "--thread" in flags
         )
 
         self.query_one("#setup-view").add_class("hidden")
@@ -395,15 +476,20 @@ class TwitterAutoApp(App[int]):
         self.query_one("#log-stream", RichLog).clear()
         self.query_one("#summary-scroll", VerticalScroll).scroll_home(animate=False)
         self.query_one("#summary-content", Static).update("Waiting for summary…")
-        self.query_one("#run-status", Static).update(f"Running {url}")
-        self.query_one("#pause", Button).set_class(not is_profile, "hidden")
-        self.query_one("#pause", Button).disabled = not is_profile
+        mode_label = "verbose" if self.show_log else "silent"
+        self.query_one("#run-status", Static).update(
+            f"Running twitter_posts_auto.py ({mode_label}) — {url}"
+        )
+        self.query_one("#pause", Button).set_class(not is_pausable, "hidden")
+        self.query_one("#pause", Button).disabled = not is_pausable
         self.query_one("#stop", Button).disabled = False
         self.query_one("#new-run", Button).disabled = True
         try:
             self.pause_file.unlink(missing_ok=True)
             self.summary_file.unlink(missing_ok=True)
-            with self.log_file.open("wb") as log:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            self.log_file.write_bytes(b"")
+            with self.log_file.open("ab") as log:
                 self.proc = await asyncio.create_subprocess_exec(
                     *self._command(url, flags),
                     stdout=log,
@@ -420,7 +506,7 @@ class TwitterAutoApp(App[int]):
         if self.proc is None:
             return
         log = self.query_one("#log-stream", RichLog)
-        should_scroll = ig_auto.is_at_scroll_end(log)
+        should_scroll = self._log_tail.should_follow(log)
         if self.show_log:
             try:
                 previous_offset = self.log_offset
@@ -434,8 +520,8 @@ class TwitterAutoApp(App[int]):
                             line.decode(errors="replace").rstrip("\r\n"),
                             scroll_end=False,
                         )
-                if should_scroll and self.log_offset != previous_offset:
-                    self.call_after_refresh(log.scroll_end, animate=False)
+                if self.log_offset != previous_offset:
+                    self._log_tail.scroll_if_following(self, log, should_scroll)
             except OSError:
                 pass
 
@@ -445,11 +531,10 @@ class TwitterAutoApp(App[int]):
             summary = ""
         if summary and summary != self.summary_text:
             summary_scroll = self.query_one("#summary-scroll", VerticalScroll)
-            follow_summary = ig_auto.is_at_scroll_end(summary_scroll)
+            follow_summary = self._summary_tail.should_follow(summary_scroll)
             self.summary_text = summary
             self.query_one("#summary-content", Static).update(summary)
-            if follow_summary:
-                self.call_after_refresh(summary_scroll.scroll_end, animate=False)
+            self._summary_tail.scroll_if_following(self, summary_scroll, follow_summary)
 
         if self.proc.returncode is not None and not self.stopping:
             if not self.summary_text:
@@ -460,18 +545,39 @@ class TwitterAutoApp(App[int]):
                 except OSError:
                     pass
                 if self.summary_text:
+                    summary_scroll = self.query_one("#summary-scroll", VerticalScroll)
+                    follow_summary = self._summary_tail.should_follow(summary_scroll)
                     self.query_one("#summary-content", Static).update(self.summary_text)
+                    self._summary_tail.scroll_if_following(
+                        self, summary_scroll, follow_summary
+                    )
             status = (
                 "Paused"
                 if self.summary_text.startswith("Status: Paused\n")
                 else "Finished"
             )
             self._finish_run(status, self.proc.returncode)
+        elif not self.stopping and self.run_started_at:
+            elapsed = int(time.monotonic() - self.run_started_at)
+            mode_label = "verbose" if self.show_log else "silent"
+            pause_suffix = (
+                " — pausing after current download..." if self.pause_requested else ""
+            )
+            self.query_one("#run-status", Static).update(
+                f"Running twitter_posts_auto.py ({mode_label}) — {elapsed}s elapsed{pause_suffix}"
+            )
 
     def _finish_run(self, status: str, code: int) -> None:
         self.proc = None
         self.exit_code = code
-        self.query_one("#run-status", Static).update(f"{status} · exit code {code}")
+        elapsed_suffix = (
+            f" ({int(time.monotonic() - self.run_started_at)}s)"
+            if self.run_started_at
+            else ""
+        )
+        self.query_one("#run-status", Static).update(
+            f"{status} twitter_posts_auto.py — exit code {code}{elapsed_suffix}"
+        )
         self.query_one("#pause", Button).disabled = True
         self.query_one("#stop", Button).disabled = True
         self.query_one("#new-run", Button).disabled = False
@@ -485,9 +591,10 @@ class TwitterAutoApp(App[int]):
         except OSError as err:
             self.notify(str(err), severity="error")
             return
+        self.pause_requested = True
         pause.disabled = True
         self.query_one("#run-status", Static).update(
-            "Pause requested · finishing the current download"
+            "Pause requested — finishing the current download..."
         )
 
     async def _stop_process(self) -> None:
@@ -531,6 +638,7 @@ class TwitterAutoApp(App[int]):
         await self._stop_process()
 
     def _copy(self, summary: bool) -> None:
+        label = "summary" if summary else "log"
         if summary:
             text = self.summary_text
         else:
@@ -539,12 +647,15 @@ class TwitterAutoApp(App[int]):
                 if self.log_file.is_file()
                 else ""
             )
-        if text:
+        if text.strip():
             self.copy_to_clipboard(text)
             ig_auto.copy_text_to_system_clipboard(text)
-            self.notify("Copied to clipboard.")
+            line_count = len(text.splitlines())
+            self.notify(f"Copied {label} to clipboard ({line_count} lines).", timeout=3)
         else:
-            self.notify("No output to copy yet.", severity="warning")
+            self.notify(
+                f"No {label} content to copy yet.", severity="warning", timeout=3
+            )
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         match event.button.id:
@@ -568,6 +679,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--url", default="", help="initial X URL")
     parser.add_argument("--max-posts", type=int, help="initial post limit")
     parser.add_argument("--limit", type=int, help="initial media file limit")
+    parser.add_argument(
+        "--thread",
+        action="store_true",
+        help="pre-check Follow self-thread for a direct post URL",
+    )
     twitter_posts_auto.add_media_arguments(parser)
     twitter_posts_auto.add_pacing_arguments(parser)
     modes = parser.add_mutually_exclusive_group()
@@ -592,9 +708,10 @@ def main(argv: list[str] | None = None) -> int:
         pacing = twitter_posts_auto.DownloadPacing.from_args(args)
     except ValueError as err:
         parser.error(str(err))
-    with TemporaryDirectory(prefix="twitter-auto-") as output_dir:
+    with TemporaryDirectory(prefix="twitter-auto-") as run_dir:
         app = TwitterAutoApp(
-            Path(output_dir),
+            twitter_posts_auto.SCRIPT_DIR,
+            pause_file=Path(run_dir) / "pause",
             initial_url=args.url,
             reload_extension=args.reload_chrome_extension,
             max_posts=args.max_posts,
@@ -602,6 +719,7 @@ def main(argv: list[str] | None = None) -> int:
             scan_source=args.scan_source,
             media_type=args.media_type,
             scan_mode=args.scan_mode,
+            follow_thread=args.thread,
             pacing=pacing,
         )
         return int(app.run() or 0)
