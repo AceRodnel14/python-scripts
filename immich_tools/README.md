@@ -6,10 +6,10 @@
 
 The script fetches and validates the album list before applying changes. It creates the parent directory if needed, keeps existing album folders, and removes obsolete empty folders. Folders with contents are preserved.
 
-Run from the repository root with Python 3.11 or newer and uv.
+Run with Python 3.11 or newer and uv — either from inside `immich_tools/` (`uv run python create_subdirs_for_albums.py ...`) or from the repository root with `--package immich-tools`.
 
 ```sh
-uv run --no-dev python immich_tools/create_subdirs_for_albums.py --dir "./albums" --url "https://immich.example.invalid/albums" --dry-run
+uv run --package immich-tools python immich_tools/create_subdirs_for_albums.py --dir "./albums" --url "https://immich.example.invalid/albums" --dry-run
 ```
 
 | Argument | Required | Behavior |

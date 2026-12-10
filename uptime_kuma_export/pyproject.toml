@@ -1,0 +1,11 @@
+[project]
+name = "uptime-kuma-export"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "python-socketio",
+  "uptime-kuma-api",
+]
+
+[tool.uv]
+package = false

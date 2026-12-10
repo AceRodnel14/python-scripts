@@ -263,9 +263,14 @@ uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.c
 
 # Stream and download media from X viewing history (Scan as you go, optional --thread)
 uv run chrome_extension_media_downloader/twitter_posts_auto.py --url https://x.com/i/history --thread
+
+# Download media from an X search query (f=media is added automatically if missing; supports as-you-go or full-first)
+uv run chrome_extension_media_downloader/twitter_posts_auto.py --url 'https://x.com/search?q=from%3AHANDLE+%F0%9F%90%B6&src=typed_query'
 ```
 
-For a direct post URL (without `/photo/N` or `/video/N`) or `https://x.com/i/history`, check **Follow self-thread** in `twitter_auto.py` or pass `--thread` on the CLI. The worker walks upward to the topmost contiguous post by the same author, then follows linear same-author continuations downward (skipping text-only replies and ignoring other users' replies). If the author has multiple separate direct replies under a post, thread discovery stops after that post and downloads the linear chain collected so far.
+For a direct post URL (without `/photo/N` or `/video/N`), an X search URL (`/search?q=...`), or `https://x.com/i/history`, check **Follow self-thread** in `twitter_auto.py` or pass `--thread` on the CLI. The worker walks upward to the topmost contiguous post by the same author, then follows linear same-author continuations downward (skipping text-only replies and ignoring other users' replies). If the author has multiple separate direct replies under a post, thread discovery stops after that post and downloads the linear chain collected so far.
+
+`https://x.com/search?q=...` automatically normalizes the URL to include `f=media` (handling percent-encoded or literal Unicode/emoji queries), scans the search media grid across matched authors in either **Scan as you go** or **Full scan first** mode, saves per-query progress in `.state/x_search_<slug>_<hash>.json` (with Pause/Resume and **Start fresh** / `--fresh`), and keeps a link inventory in `.state/x_search_<slug>_<hash>_<media_type>.txt`.
 
 `https://x.com/i/history` runs strictly in **Scan as you go** mode, downloading media posts from any author as it scrolls, saving progress in `.state/x_history.json` (with Pause/Resume and **Start fresh** / `--fresh`), and keeping a link inventory in `.state/x_history_<media_type>.txt`. When `--thread` is enabled on `/i/history`, each unfinished media post is expanded on the reusable detail tab while the History tab holds its scroll position, deduplicating posts that belong to the same thread.
 

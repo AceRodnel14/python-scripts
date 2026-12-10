@@ -1,6 +1,6 @@
 # Media metadata v1
 
-These commands retain the v1 arguments. For folder-date and prefix-date updates or read-only inspection, see the [v2 tools](../v2/README.md). Use Python 3.11 or newer and uv. The examples start from the repository root.
+These commands retain the v1 arguments. For folder-date and prefix-date updates or read-only inspection, see the [v2 tools](../v2/README.md). Use Python 3.11 or newer and uv — run from inside `media_metadata/v1/` (`uv run python ...`) or from the repository root with `--package media-metadata`.
 
 ## Update media metadata
 
@@ -9,7 +9,7 @@ These commands retain the v1 arguments. For folder-date and prefix-date updates 
 The updater looks for ExifTool in the working directory under the name `exiftool` (`exiftool.exe` on Windows). It also writes `0Match.log`, `0NotMatch.log`, and `0FileChanged.log` there. Files it cannot process may be moved to `failed/` or `riff/` in that directory.
 
 ```sh
-uv run --no-dev python media_metadata/v1/update_media_metadata.py --directory "./photos,./videos" --workers 50 --verbose
+uv run --package media-metadata python media_metadata/v1/update_media_metadata.py --directory "./photos,./videos" --workers 50 --verbose
 ```
 
 | Argument | Required | Behavior |
@@ -24,7 +24,7 @@ uv run --no-dev python media_metadata/v1/update_media_metadata.py --directory ".
 [`convert_jpg_to_webp.py`](convert_jpg_to_webp.py) detects files that already contain WEBP data. It copies them to `changed/` with a `.webp` extension and moves original JPG and JPEG files to `processed/`. Both output directories are relative to the working directory.
 
 ```sh
-uv run --no-dev python media_metadata/v1/convert_jpg_to_webp.py "./photos,./videos"
+uv run --package media-metadata python media_metadata/v1/convert_jpg_to_webp.py "./photos,./videos"
 ```
 
 | Argument | Required | Behavior |

@@ -5,7 +5,7 @@
         "group": 2,
         "formats": [
           "%Y-%m-%dT%H%M%S.%fZ",
-          "%Y-%m-%dT%H%M%S%Z"
+          "%Y-%m-%dT%H%M%SZ"
         ]
       },
       {
@@ -13,7 +13,7 @@
         "group": 2,
         "formats": [
           "%Y-%m-%dT%H%M%S.%fZ",
-          "%Y-%m-%dT%H%M%S%Z"
+          "%Y-%m-%dT%H%M%SZ"
         ]
       },
       {
@@ -26,22 +26,30 @@
       {
         "regex": "^(\\d{6})\\s+.*",
         "group": 1,
-        "formats": []
+        "formats": [
+          "%y%m%d"
+        ]
       },
       {
         "regex": "^(\\d{6})-.*",
         "group": 1,
-        "formats": []
+        "formats": [
+          "%y%m%d"
+        ]
       },
       {
         "regex": "^(\\d{6})\\..*",
         "group": 1,
-        "formats": []
+        "formats": [
+          "%y%m%d"
+        ]
       },
       {
         "regex": "^(\\d{6})_.*",
         "group": 1,
-        "formats": []
+        "formats": [
+          "%y%m%d"
+        ]
       }
     ]
   }

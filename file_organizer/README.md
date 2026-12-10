@@ -1,15 +1,15 @@
 # File organizer
 
-Run the examples from the repository root with Python 3.11 or newer and uv. Files and folders are handled one level at a time.
+Run with Python 3.11 or newer and uv — either from inside `file_organizer/` (`uv run python ...`) or from the repository root with `--package file-organizer`. Files and folders are handled one level at a time.
 
 ## Categorize files
 
 [`categorize_files.py`](categorize_files.py) groups files by the text before the first occurrence of a separator. For example, `Album__001.jpg` belongs to `Album` when the separator is `__`. A move uses the first alphabetically sorted subdirectory whose name contains the group name, or creates `AUTO <group>` if none matches.
 
 ```sh
-uv run --no-dev python file_organizer/categorize_files.py --dir "./inbox" --separator "__"
-uv run --no-dev python file_organizer/categorize_files.py --dir "./inbox" --separator "__" --create-json "./groups.json" --detailed
-uv run --no-dev python file_organizer/categorize_files.py --dir "./inbox" --separator "__" --parallel-scan --workers 50 --move
+uv run --package file-organizer python file_organizer/categorize_files.py --dir "./inbox" --separator "__"
+uv run --package file-organizer python file_organizer/categorize_files.py --dir "./inbox" --separator "__" --create-json "./groups.json" --detailed
+uv run --package file-organizer python file_organizer/categorize_files.py --dir "./inbox" --separator "__" --parallel-scan --workers 50 --move
 ```
 
 | Argument | Required | Behavior |
@@ -28,7 +28,7 @@ uv run --no-dev python file_organizer/categorize_files.py --dir "./inbox" --sepa
 [`decategorize_files.py`](decategorize_files.py) moves files from immediate subdirectories into their parent. It leaves the subdirectories in place and asks you to type `yes` before making moves. Both file movers reject destination collisions and preserve the files at the conflicting paths.
 
 ```sh
-uv run --no-dev python file_organizer/decategorize_files.py --dir "./inbox" --dry-run
+uv run --package file-organizer python file_organizer/decategorize_files.py --dir "./inbox" --dry-run
 ```
 
 | Argument | Required | Behavior |
@@ -42,7 +42,7 @@ uv run --no-dev python file_organizer/decategorize_files.py --dir "./inbox" --dr
 [`delete_empty_subdirs.py`](delete_empty_subdirs.py) lists and removes empty immediate subdirectories. An applied run asks you to type `yes`.
 
 ```sh
-uv run --no-dev python file_organizer/delete_empty_subdirs.py --dir "./inbox" --dry-run
+uv run --package file-organizer python file_organizer/delete_empty_subdirs.py --dir "./inbox" --dry-run
 ```
 
 | Argument | Required | Behavior |
@@ -56,7 +56,7 @@ uv run --no-dev python file_organizer/delete_empty_subdirs.py --dir "./inbox" --
 [`init_mirror_subdirs.py`](init_mirror_subdirs.py) creates folders in an existing destination using the source’s immediate subdirectory names. It removes obsolete empty folders and preserves folders with contents. The source and destination must be different directories.
 
 ```sh
-uv run --no-dev python file_organizer/init_mirror_subdirs.py --src "./source" --dst "./destination" --dry-run
+uv run --package file-organizer python file_organizer/init_mirror_subdirs.py --src "./source" --dst "./destination" --dry-run
 ```
 
 | Argument | Required | Behavior |
@@ -71,7 +71,7 @@ uv run --no-dev python file_organizer/init_mirror_subdirs.py --src "./source" --
 [`rename_subdirs.py`](rename_subdirs.py) normalizes the first three space separators to em dashes and strips a trailing `-YYYYMMDD_HHMMSS`. For example, `one two three four five-20260101_120000` becomes `one—two—three—four five`.
 
 ```sh
-uv run --no-dev python file_organizer/rename_subdirs.py --dir "./inbox" --dry-run
+uv run --package file-organizer python file_organizer/rename_subdirs.py --dir "./inbox" --dry-run
 ```
 
 | Argument | Required | Behavior |

@@ -2,13 +2,13 @@
 
 ## Export monitor endpoints
 
-[`export_monitors.py`](export_monitors.py) connects over Socket.IO and prints one line per monitor. The output includes endpoint details such as URLs, hostnames, and ports when available. Run from the repository root with Python 3.11 or newer and uv.
+[`export_monitors.py`](export_monitors.py) connects over Socket.IO and prints one line per monitor. The output includes endpoint details such as URLs, hostnames, and ports when available. Dependencies are declared in [`pyproject.toml`](pyproject.toml). Run from inside `uptime_kuma_export/` (`uv run python export_monitors.py`) or from the repository root with `--package uptime-kuma-export`.
 
 ```sh
 export KUMA_URL="https://uptime.example.invalid"
 export KUMA_USERNAME="your-username"
 export KUMA_PASSWORD="your-password"
-uv run --no-dev --group kuma python uptime_kuma_export/export_monitors.py
+uv run --package uptime-kuma-export python uptime_kuma_export/export_monitors.py
 ```
 
 | Environment variable | Required | Behavior |

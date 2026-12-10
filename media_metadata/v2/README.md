@@ -4,7 +4,7 @@ These tools inspect media timestamps, preview filename matches, and update times
 
 ## Requirements
 
-Run from the repository root with Python 3.11 or newer and uv. The commands that inspect file contents or write timestamps require ExifTool. Use `--exiftool PATH` to select an executable. Otherwise, the scripts check `PATH`, the v2 script directory, and the working directory in that order. The two filename interfaces use the `textual` dependency group.
+Run with Python 3.11 or newer and uv — either from inside `media_metadata/v2/` (`uv run python <script>.py ...`) or from the repository root with `--package media-metadata`. Dependencies for this folder are declared in [`../pyproject.toml`](../pyproject.toml) (only `textual`, without unrelated repo tools). The commands that inspect file contents or write timestamps require ExifTool. Resolution order is `--exiftool PATH`, `EXIFTOOL_PATH` (or `EXIFTOOL`) in the environment, `EXIFTOOL_PATH` in `media_metadata/v2/.env` (copy [`.env.sample`](.env.sample) to `.env`), `PATH`, the v2 script directory, and the working directory.
 
 The filename matcher uses `pattern.json` from the working directory when present and otherwise uses the [bundled patterns](pattern.json). Common filename forms include the following.
 
@@ -18,7 +18,7 @@ The filename matcher uses `pattern.json` from the working directory when present
 [`update_media_metadata.py`](update_media_metadata.py) writes timestamps extracted from matching filenames to the media files. It writes `0Match.log`, `0NotMatch.log`, and `0FileChanged.log` in the working directory. Files it cannot process may be moved to `failed/` or `riff/` there.
 
 ```sh
-uv run --no-dev python media_metadata/v2/update_media_metadata.py --dir "./photos,./videos" --workers 50 --verbose
+uv run --package media-metadata python media_metadata/v2/update_media_metadata.py --dir "./photos,./videos" --workers 50 --verbose
 ```
 
 | Argument | Required | Behavior |
@@ -29,12 +29,26 @@ uv run --no-dev python media_metadata/v2/update_media_metadata.py --dir "./photo
 | `--exiftool PATH` | No | Override the ExifTool location. |
 | `-h`, `--help` | No | Show command help. |
 
+## Check pattern and timestamp compliance
+
+[`check_media_compliance.py`](check_media_compliance.py) opens a read-only Textual summary showing total compliant and non-compliant files grouped into clickable dropdowns by reason (pattern non-compliant, invalid filename date/timestamp, missing embedded timestamp, full or partial timestamp mismatch across embedded ExifTool attributes, and ExifTool read errors). `YYMMDD` filenames match on date only; complete timestamps compare up to the second while ignoring fractional seconds, timezones (`Z`, `+0800`, `+08:00`, etc.), and trailing suffixes like `_1` or `(1)`.
+
+```sh
+uv run --package media-metadata python media_metadata/v2/check_media_compliance.py --dir "./photos,./videos"
+```
+
+| Argument | Required | Behavior |
+| --- | --- | --- |
+| `--dir DIRS` | Yes | Comma-separated directories to scan (non-recursive). |
+| `--exiftool PATH` | No | Override the ExifTool location (takes precedence over `EXIFTOOL_PATH` in `media_metadata/v2/.env`). |
+| `-h`, `--help` | No | Show command help. |
+
 ## Browse filename matches
 
 [`check_media_metadata.py`](check_media_metadata.py) opens a read-only Textual view of filename matches. Use **Show matched files** or **Show not matched files** to inspect the results.
 
 ```sh
-uv run --no-dev --group textual python media_metadata/v2/check_media_metadata.py --dir "./photos,./videos"
+uv run --package media-metadata python media_metadata/v2/check_media_metadata.py --dir "./photos,./videos"
 ```
 
 | Argument | Required | Behavior |
@@ -47,7 +61,7 @@ uv run --no-dev --group textual python media_metadata/v2/check_media_metadata.py
 [`check_media_metadata_ui.py`](check_media_metadata_ui.py) opens a Textual form. Enter one filename per line and select **Check Patterns** to see which pattern each name matches. The form reads the text you enter without opening those media files.
 
 ```sh
-uv run --no-dev --group textual python media_metadata/v2/check_media_metadata_ui.py
+uv run --package media-metadata python media_metadata/v2/check_media_metadata_ui.py
 ```
 
 | Argument | Required | Behavior |
@@ -59,7 +73,7 @@ uv run --no-dev --group textual python media_metadata/v2/check_media_metadata_ui
 [`check_file_timestamps.py`](check_file_timestamps.py) prints `DateTimeOriginal`, `CreateDate`, `CreationTime`, and `ModifyDate` without modifying files.
 
 ```sh
-uv run --no-dev python media_metadata/v2/check_file_timestamps.py --dir "./photos"
+uv run --package media-metadata python media_metadata/v2/check_file_timestamps.py --dir "./photos"
 ```
 
 | Argument | Required | Behavior |
@@ -73,7 +87,7 @@ uv run --no-dev python media_metadata/v2/check_file_timestamps.py --dir "./photo
 [`convert_jpg_to_webp.py`](convert_jpg_to_webp.py) checks the actual file type. It copies files that contain WEBP data under another extension to `changed/` with a `.webp` extension. It moves original JPG and JPEG files to `processed/`. Both output directories are relative to the working directory.
 
 ```sh
-uv run --no-dev python media_metadata/v2/convert_jpg_to_webp.py --dir "./photos,./videos"
+uv run --package media-metadata python media_metadata/v2/convert_jpg_to_webp.py --dir "./photos,./videos"
 ```
 
 | Argument | Required | Behavior |
@@ -87,7 +101,7 @@ uv run --no-dev python media_metadata/v2/convert_jpg_to_webp.py --dir "./photos,
 [`update_by_folder.py`](update_by_folder.py) looks for immediate child directories named `YYMMDD` and sets the timestamps of supported media inside them to midnight on that date. For example, pass `--dir "./albums"` to process files in `./albums/260102/`.
 
 ```sh
-uv run --no-dev python media_metadata/v2/update_by_folder.py --dir "./albums" --workers 50 --dry-run
+uv run --package media-metadata python media_metadata/v2/update_by_folder.py --dir "./albums" --workers 50 --dry-run
 ```
 
 | Argument | Required | Behavior |
@@ -103,7 +117,7 @@ uv run --no-dev python media_metadata/v2/update_by_folder.py --dir "./albums" --
 [`update_by_prefix.py`](update_by_prefix.py) sets timestamps to midnight using the `YYMMDD` at the start of each filename. It skips files whose `DateTimeOriginal` already matches.
 
 ```sh
-uv run --no-dev python media_metadata/v2/update_by_prefix.py --dir "./photos" --dry-run
+uv run --package media-metadata python media_metadata/v2/update_by_prefix.py --dir "./photos" --dry-run
 ```
 
 | Argument | Required | Behavior |

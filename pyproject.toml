@@ -3,20 +3,38 @@ name = "python-scripts"
 version = "0.1.0"
 requires-python = ">=3.11"
 
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = [
+  "file_organizer",
+  "immich_tools",
+  "jira_worklog_export",
+  "list_files",
+  "media_metadata",
+  "uptime_kuma_export",
+]
+
 [dependency-groups]
 dev = [
   "pytest>=8",
   "ruff>=0.17,<0.18",
-  { include-group = "jira" },
-  { include-group = "kuma" },
-  { include-group = "textual" },
+  "file-organizer",
+  "immich-tools",
+  "jira-worklog-export",
+  "list-files",
+  "media-metadata",
+  "uptime-kuma-export",
 ]
-jira = ["matplotlib", "pandas", "pytz", "requests", "streamlit"]
-kuma = ["python-socketio", "uptime-kuma-api"]
-textual = ["textual>=1,<2"]
 
-[tool.uv]
-package = false
+[tool.uv.sources]
+file-organizer = { workspace = true }
+immich-tools = { workspace = true }
+jira-worklog-export = { workspace = true }
+list-files = { workspace = true }
+media-metadata = { workspace = true }
+uptime-kuma-export = { workspace = true }
 
 [tool.ruff]
 target-version = "py311"

@@ -56,6 +56,7 @@ class TwitterAutoApp(App[int]):
     CSS = """
     #setup-view { height: 1fr; padding: 1 2; }
     #env-info { color: $text-muted; margin-bottom: 1; }
+    #url-note { color: $text-muted; height: auto; }
     #setup-view Label { margin-top: 1; }
     #checkpoint-controls { height: auto; align: left middle; }
     #checkpoint-info { width: 1fr; height: auto; padding-left: 1; }
@@ -136,12 +137,15 @@ class TwitterAutoApp(App[int]):
                 id="env-info",
                 markup=False,
             )
-            yield Label("X profile, history (/i/history), post, photo, or video URL")
+            yield Label(
+                "X profile, search (/search?q=...), history (/i/history), post, photo, or video URL"
+            )
             yield Input(
                 self.initial_url,
-                placeholder="https://x.com/HANDLE or https://x.com/i/history",
+                placeholder="https://x.com/HANDLE, https://x.com/search?q=..., or https://x.com/i/history",
                 id="url-input",
             )
+            yield Static("", id="url-note", classes="hidden", markup=False)
             with Horizontal(id="checkpoint-controls", classes="hidden"):
                 yield Checkbox("Start fresh", id="fresh-cb")
                 yield Static("", id="checkpoint-info", markup=False)
@@ -279,7 +283,9 @@ class TwitterAutoApp(App[int]):
     def _read_setup(self) -> tuple[str, list[str]]:
         raw_url = self.query_one("#url-input", Input).value.strip()
         if not raw_url:
-            raise ValueError("Enter an X profile, post, photo, or video URL.")
+            raise ValueError(
+                "Enter an X profile, search (/search?q=...), history (/i/history), post, photo, or video URL."
+            )
         url = twitter_posts_auto.normalize_target(raw_url)
         flags = ["--reload-chrome-extension"] if self.reload_extension else []
         for input_id, flag, name in (
@@ -295,13 +301,22 @@ class TwitterAutoApp(App[int]):
         if media_type in ("photos", "videos"):
             flags.extend(("--media-type", str(media_type)))
         is_history = twitter_posts_auto.is_history_url(url)
+        is_search = twitter_posts_auto.is_search_url(url)
         post_match = twitter_posts_auto.POST_PATH.fullmatch(urlsplit(url).path)
-        if is_history or (post_match is not None and post_match[3] is None):
+        if (
+            is_history
+            or is_search
+            or (post_match is not None and post_match[3] is None)
+        ):
             if self.query_one("#follow-thread", Checkbox).value:
                 flags.append("--thread")
-        if is_history and self.query_one("#fresh-cb", Checkbox).value:
+        if (is_history or is_search) and self.query_one("#fresh-cb", Checkbox).value:
             flags.append("--fresh")
-        if twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path):
+        if is_search:
+            mode = self.query_one("#scan-mode", Select).value
+            if mode == "full-first":
+                flags.extend(("--scan-mode", str(mode)))
+        if twitter_posts_auto.profile_handle(url) is not None:
             mode = self.query_one("#scan-mode", Select).value
             if mode == "full-first":
                 flags.extend(("--scan-mode", str(mode)))
@@ -329,41 +344,64 @@ class TwitterAutoApp(App[int]):
         return url, flags
 
     def _validate_setup(self) -> None:
+        raw_url = self.query_one("#url-input", Input).value.strip()
         try:
             url, _ = self._read_setup()
         except ValueError as err:
             message = str(err)
-            profile = None
+            url = ""
+            handle = None
             post = None
             is_history = False
+            search_q = None
         else:
             message = ""
             path = urlsplit(url).path
-            profile = twitter_posts_auto.PROFILE_PATH.fullmatch(path)
+            handle = twitter_posts_auto.profile_handle(url)
             post = twitter_posts_auto.POST_PATH.fullmatch(path)
             is_history = twitter_posts_auto.HISTORY_PATH.fullmatch(path) is not None
+            search_q = twitter_posts_auto.search_query(url)
+        is_search = search_q is not None
         self.query_one("#validation", Static).update(message)
+        url_note = self.query_one("#url-note", Static)
+        if is_search and search_q is not None:
+            note = f"Search query: {search_q}"
+            if url != raw_url:
+                note += f"  |  Updated URL (f=media): {url}"
+            url_note.update(note)
+            url_note.remove_class("hidden")
+        else:
+            url_note.update("")
+            url_note.add_class("hidden")
         source = self.query_one("#scan-source", Select)
-        source.disabled = profile is None
+        source.disabled = handle is None
         scan_mode = self.query_one("#scan-mode", Select)
         if is_history and scan_mode.value != "as-you-go":
             scan_mode.value = "as-you-go"
-        scan_mode.disabled = profile is None
+        scan_mode.disabled = handle is None and not is_search
         self.query_one("#include-reposts", Checkbox).disabled = (
-            profile is None or source.value == "media"
+            handle is None or source.value == "media"
         )
         self.query_one("#follow-thread", Checkbox).disabled = not (
-            is_history or (post is not None and post[3] is None)
+            is_history or is_search or (post is not None and post[3] is None)
         )
         can_start = self._refresh_checkpoint_controls(
-            profile[1] if profile else None, is_history=is_history
+            handle,
+            is_history=is_history,
+            search_query=search_q,
         )
         self.query_one("#start", Button).disabled = bool(message) or not can_start
 
     def _refresh_checkpoint_controls(
-        self, handle: str | None, *, is_history: bool = False
+        self,
+        handle: str | None,
+        *,
+        is_history: bool = False,
+        search_query: str | None = None,
     ) -> bool:
-        has_checkpoint_scope = handle is not None or is_history
+        has_checkpoint_scope = (
+            handle is not None or is_history or search_query is not None
+        )
         self.query_one("#checkpoint-controls").set_class(
             not has_checkpoint_scope, "hidden"
         )
@@ -374,11 +412,12 @@ class TwitterAutoApp(App[int]):
 
         fresh = self.query_one("#fresh-cb", Checkbox).value
         info = self.query_one("#checkpoint-info", Static)
-        path = (
-            twitter_posts_auto.history_checkpoint_path()
-            if is_history
-            else twitter_posts_auto.checkpoint_path(handle or "")
-        )
+        if is_history:
+            path = twitter_posts_auto.history_checkpoint_path()
+        elif search_query is not None:
+            path = twitter_posts_auto.search_checkpoint_path(search_query)
+        else:
+            path = twitter_posts_auto.checkpoint_path(handle or "")
         try:
             checkpoint = twitter_posts_auto.read_checkpoint(path)
         except (OSError, RuntimeError):
@@ -389,11 +428,13 @@ class TwitterAutoApp(App[int]):
             return fresh
 
         if checkpoint is None:
-            info.update(
-                "No saved history progress yet."
-                if is_history
-                else "No saved progress yet."
-            )
+            if is_history:
+                empty_note = "No saved history progress yet."
+            elif search_query is not None:
+                empty_note = "No saved search progress yet."
+            else:
+                empty_note = "No saved progress yet."
+            info.update(empty_note)
         elif fresh:
             info.update(
                 "The previous checkpoint will be backed up when you start over."
@@ -407,7 +448,12 @@ class TwitterAutoApp(App[int]):
                 | checkpoint.completed_kinds.keys()
             )
             completed = sum(checkpoint.is_complete(post_id, kind) for post_id in ids)
-            scope_label = "History progress" if is_history else "Account history"
+            if is_history:
+                scope_label = "History progress"
+            elif search_query is not None:
+                scope_label = "Search progress"
+            else:
+                scope_label = "Account history"
             info.update(
                 f"{scope_label} ({media_type}) · {completed} completed · {len(ids) - completed} to check"
             )
@@ -455,6 +501,9 @@ class TwitterAutoApp(App[int]):
         if self.proc is not None or self.query_one("#start", Button).disabled:
             return
         url, flags = self._read_setup()
+        url_input = self.query_one("#url-input", Input)
+        if url_input.value.strip() != url:
+            url_input.value = url
         self.show_log = self.query_one("#show-log", Checkbox).value
         self.active_url = url
         self.run_started_at = time.monotonic()
@@ -465,8 +514,9 @@ class TwitterAutoApp(App[int]):
         self._log_tail.reset()
         self._summary_tail.reset()
         is_pausable = (
-            twitter_posts_auto.PROFILE_PATH.fullmatch(urlsplit(url).path) is not None
+            twitter_posts_auto.profile_handle(url) is not None
             or twitter_posts_auto.is_history_url(url)
+            or twitter_posts_auto.is_search_url(url)
             or "--thread" in flags
         )
 

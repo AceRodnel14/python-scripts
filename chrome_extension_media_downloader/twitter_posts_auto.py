@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 if __package__:
     from . import ig_posts_auto as media_downloader
@@ -96,6 +97,7 @@ HANDLE = r"[a-zA-Z0-9_]{1,15}"
 PROFILE_PATH = re.compile(rf"/({HANDLE})(?:/media)?/?")
 HISTORY_PATH = re.compile(r"/i/history/?", re.IGNORECASE)
 HISTORY_URL = f"{ORIGIN}/i/history"
+SEARCH_PATH = re.compile(r"/search/?", re.IGNORECASE)
 POST_PATH = re.compile(
     rf"/({HANDLE})/status/([0-9]+)(?:/(photo|video)/([1-9][0-9]*))?/?"
 )
@@ -522,6 +524,39 @@ def history_checkpoint_path(state_dir: Path | None = None) -> Path:
     return folder / "x_history.json"
 
 
+def search_query(url: str) -> str | None:
+    """Return the decoded non-empty `q` parameter when url is an X search URL."""
+    target = urlsplit(url.strip())
+    if (
+        target.scheme not in {"http", "https"}
+        or target.netloc.lower() not in X_HOSTS
+        or SEARCH_PATH.fullmatch(target.path) is None
+    ):
+        return None
+    for key, value in parse_qsl(target.query, keep_blank_values=False):
+        if key == "q" and value.strip():
+            return value.strip()
+    return None
+
+
+def is_search_url(url: str) -> bool:
+    """Return True when url is an X search URL with a non-empty query."""
+    return search_query(url) is not None
+
+
+def search_key(query: str) -> str:
+    """Return a filesystem-safe, collision-resistant key for an X search query."""
+    normalized = " ".join(query.strip().split()).casefold()
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
+    slug = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")[:32]
+    return f"{slug}_{digest}" if slug else digest
+
+
+def search_checkpoint_path(query: str, state_dir: Path | None = None) -> Path:
+    folder = state_dir if state_dir is not None else media_downloader.DEFAULT_STATE_DIR
+    return folder / f"x_search_{search_key(query)}.json"
+
+
 def is_history_url(url: str) -> bool:
     """Return True when url points to X's viewing history timeline (/i/history)."""
     target = urlsplit(url.strip())
@@ -530,6 +565,17 @@ def is_history_url(url: str) -> bool:
         and target.netloc.lower() in X_HOSTS
         and HISTORY_PATH.fullmatch(target.path) is not None
     )
+
+
+def profile_handle(url: str) -> str | None:
+    """Return the X profile handle when url points to a user profile (not /search, /i, etc.)."""
+    target = urlsplit(url.strip())
+    if target.scheme not in {"http", "https"} or target.netloc.lower() not in X_HOSTS:
+        return None
+    match = PROFILE_PATH.fullmatch(target.path)
+    if match and match[1].lower() not in NON_PROFILE_PATHS:
+        return match[1]
+    return None
 
 
 def read_checkpoint(path: Path) -> Checkpoint | None:
@@ -631,15 +677,52 @@ def history_checkpoint(state_dir: Path, *, fresh: bool = False) -> Iterator[Chec
         yield checkpoint
 
 
+@contextmanager
+def search_checkpoint(
+    state_dir: Path, query: str, *, fresh: bool = False
+) -> Iterator[Checkpoint]:
+    with checkpoint_session(
+        search_checkpoint_path(query, state_dir), f"X search ({query})", fresh=fresh
+    ) as checkpoint:
+        yield checkpoint
+
+
 def normalize_target(url: str) -> str:
     target = urlsplit(url.strip())
     if target.scheme not in {"http", "https"} or target.netloc.lower() not in X_HOSTS:
         raise ValueError(
-            "Pass an https://x.com or https://twitter.com profile, history (/i/history), post, photo, or video URL."
+            "Pass an https://x.com or https://twitter.com profile, search (/search?q=...), history (/i/history), post, photo, or video URL."
         )
 
     if HISTORY_PATH.fullmatch(target.path):
         return HISTORY_URL
+    if SEARCH_PATH.fullmatch(target.path):
+        pairs = parse_qsl(target.query, keep_blank_values=False)
+        query_value = next(
+            (value.strip() for key, value in pairs if key == "q" and value.strip()),
+            None,
+        )
+        if not query_value:
+            raise ValueError(
+                "Pass an X search URL with a non-empty q=... query parameter."
+            )
+        updated: list[tuple[str, str]] = []
+        saw_q = False
+        saw_f = False
+        for key, value in pairs:
+            if key == "q":
+                if not saw_q:
+                    updated.append(("q", query_value))
+                    saw_q = True
+            elif key == "f":
+                if not saw_f:
+                    updated.append(("f", "media"))
+                    saw_f = True
+            else:
+                updated.append((key, value))
+        if not saw_f:
+            updated.append(("f", "media"))
+        return f"{ORIGIN}/search?{urlencode(updated)}"
     post = POST_PATH.fullmatch(target.path)
     if post:
         return ORIGIN + target.path.rstrip("/")
@@ -647,7 +730,7 @@ def normalize_target(url: str) -> str:
     if profile and profile[1].lower() not in NON_PROFILE_PATHS:
         return f"{ORIGIN}/{profile[1]}"
     raise ValueError(
-        "Pass an X profile, history (/i/history), post, /photo/N, or /video/N URL."
+        "Pass an X profile, search (/search?q=...), history (/i/history), post, /photo/N, or /video/N URL."
     )
 
 
@@ -869,14 +952,15 @@ def scan_button(page: Page, target: PostTarget, post_id: str) -> Locator | None:
 
 
 def format_target_label(url: str) -> str:
-    """Return '@handle (url)' for X profiles, 'X history (url)' for history, or 'url'."""
+    """Return '@handle (url)', 'X search ...', 'X history (url)', or 'url'."""
     if not url:
         return "X target"
     if HISTORY_PATH.fullmatch(urlsplit(url).path):
         return f"X history ({url})"
-    match = PROFILE_PATH.fullmatch(urlsplit(url).path)
-    if match:
-        return f"@{match[1]} ({url})"
+    if (query := search_query(url)) is not None:
+        return f"X search '{query}' ({url})"
+    if (handle := profile_handle(url)) is not None:
+        return f"@{handle} ({url})"
     return url
 
 
@@ -1839,6 +1923,57 @@ def history_posts(
     )
 
 
+def search_media_posts(
+    page: Page,
+    url: str,
+    args: argparse.Namespace,
+    pause_requested: Callable[[], bool],
+    progress: RunProgress,
+) -> Iterator[PostTarget]:
+    """Stream media posts from an X search f=media grid as you scroll."""
+    kind = MEDIA_TYPES[args.media_type]
+    logging.info("Scanning Search Media (%s).", search_query(url) or url)
+    progress.update("Scanning Search Media")
+    open_target(page, url, args.timeout, args.login_timeout)
+    page.evaluate("window.scrollTo(0, 0)")
+
+    tiles = page.locator(f"main a:has(> {TILE_BUTTON})")
+    empty = page.get_by_text(
+        re.compile(
+            r"no results for|nothing to see here|no (?:posts|media|videos|photos) yet",
+            re.I,
+        )
+    )
+    tiles.or_(empty).first.wait_for(state="visible", timeout=args.timeout * 1000)
+
+    def read_tiles() -> list[str]:
+        return tiles.evaluate_all("links => links.map(link => link.href)")
+
+    seen: set[str] = set()
+    for batch in scroll_batches(page, read_tiles, pause_requested):
+        for link in batch:
+            address = urlsplit(link)
+            post = POST_PATH.fullmatch(address.path)
+            if (
+                address.hostname not in X_HOSTS
+                or not post
+                or post[3] not in ("photo", "video")
+                or post[2] in seen
+            ):
+                continue
+            if kind is not None and post[3] != kind:
+                continue
+            seen.add(post[2])
+            tile = ORIGIN + address.path.rstrip("/")
+            yield PostTarget(
+                f"{ORIGIN}/{post[1]}/status/{post[2]}",
+                (tile,),
+                kind=kind,
+                kinds=(post[3],),
+                tile=tile,
+            )
+
+
 def expand_self_threads(
     targets: Iterator[PostTarget],
     detail_tab: Callable[[], Page],
@@ -1986,6 +2121,95 @@ def run(
                     detail_tab=tabs.detail,
                 )
 
+        if (query := search_query(target)) is not None:
+            with (
+                search_checkpoint(
+                    args.state_dir, query, fresh=args.fresh
+                ) as checkpoint,
+                ExitStack() as stack,
+            ):
+                tabs = profile_scan.ProfileTabs(context, stack)
+                timeline = tabs.listing
+                logging.info("Opened the X search media listing tab.")
+                logging.info("Search progress: %s", checkpoint.path)
+                thread_label = ", thread" if getattr(args, "thread", False) else ""
+                progress.scope = (
+                    f"search, {args.media_type}, {args.scan_mode}{thread_label}"
+                )
+                inv_path = (
+                    args.state_dir
+                    / f"x_search_{search_key(query)}_{args.media_type}.txt"
+                )
+                inventory = profile_scan.LinkInventory(inv_path)
+                logging.info("Link inventory: %s", inv_path)
+
+                def search_discovered() -> Iterator[PostTarget]:
+                    for item in search_media_posts(
+                        timeline, target, args, pause_requested, progress
+                    ):
+                        inventory.remember([item.url])
+                        yield item
+
+                queue = profile_scan.sequence(
+                    search_discovered(),
+                    args.scan_mode,
+                    lambda: timeline.goto("about:blank"),
+                    pause_requested,
+                )
+                if args.scan_mode == "full-first":
+                    collected = list(queue)
+                    if not pause_requested():
+                        discovered_posts = {
+                            item.url.rsplit("/", 1)[1] for item in collected
+                        }
+                        pending_posts = {
+                            item.url.rsplit("/", 1)[1]
+                            for item in collected
+                            if not checkpoint.is_complete(
+                                item.url.rsplit("/", 1)[1], item.kind
+                            )
+                        }
+                        planned = (
+                            min(len(pending_posts), args.max_posts)
+                            if args.max_posts is not None
+                            else len(pending_posts)
+                        )
+                        progress.total_posts = planned
+                        already_done = len(discovered_posts) - len(pending_posts)
+                        if already_done:
+                            logging.info(
+                                "Collected %s post(s): %s to download, %s already completed.",
+                                len(discovered_posts),
+                                planned,
+                                already_done,
+                            )
+                        else:
+                            logging.info(
+                                "Collected %s post(s) (%s to download).",
+                                len(discovered_posts),
+                                planned,
+                            )
+                    queue = iter(collected)
+                if getattr(args, "thread", False):
+                    queue = expand_self_threads(
+                        queue,
+                        tabs.detail,
+                        args,
+                        pause_requested,
+                        progress,
+                        checkpoint,
+                        inventory,
+                    )
+                return download_posts(
+                    timeline,
+                    queue,
+                    args,
+                    pause_requested,
+                    checkpoint=checkpoint,
+                    progress=progress,
+                    detail_tab=tabs.detail if args.scan_mode == "as-you-go" else None,
+                )
+
         post_match = POST_PATH.fullmatch(urlsplit(target).path)
         if post_match:
             if getattr(args, "thread", False):
@@ -2100,7 +2324,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     add_reload_argument(parser)
     parser.add_argument(
-        "--url", default=os.getenv("X_URL"), help="X profile, post, or attachment URL"
+        "--url",
+        default=os.getenv("X_URL"),
+        help="X profile, search (/search?q=...), history (/i/history), post, or attachment URL",
     )
     parser.add_argument(
         "--limit", type=int, help="maximum number of media files to save"
@@ -2214,18 +2440,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_posts is not None and args.max_posts < 1:
         parser.error("--max-posts must be at least 1")
     is_history = HISTORY_PATH.fullmatch(urlsplit(args.url).path) is not None
-    is_profile = PROFILE_PATH.fullmatch(urlsplit(args.url).path) is not None
-    if args.fresh and (args.setup_only or not (is_profile or is_history)):
-        parser.error("--fresh requires a profile or /i/history download run")
+    is_search = is_search_url(args.url)
+    is_profile = profile_handle(args.url) is not None
+    if args.fresh and (args.setup_only or not (is_profile or is_history or is_search)):
+        parser.error("--fresh requires a profile, search, or /i/history download run")
     if is_history and args.scan_mode != "as-you-go":
         parser.error("/i/history only supports --scan-mode as-you-go")
     post_target = POST_PATH.fullmatch(urlsplit(args.url).path)
     if args.thread and (
         args.setup_only
-        or not (is_history or (post_target is not None and post_target[3] is None))
+        or not (
+            is_history
+            or is_search
+            or (post_target is not None and post_target[3] is None)
+        )
     ):
         parser.error(
-            "--thread requires a direct post URL (without /photo/N or /video/N) or /i/history"
+            "--thread requires a direct post URL (without /photo/N or /video/N), search URL, or /i/history"
         )
     if not 1 <= args.cdp_port <= 65535:
         parser.error("--cdp-port must be between 1 and 65535")
@@ -2243,11 +2474,7 @@ def main(argv: list[str] | None = None) -> int:
         console=not args.no_console_log,
         append=args.no_console_log,
     )
-    if (
-        args.single_tab
-        and args.scan_mode == "as-you-go"
-        and PROFILE_PATH.fullmatch(urlsplit(args.url).path)
-    ):
+    if args.single_tab and args.scan_mode == "as-you-go" and is_profile:
         logging.warning(
             "Scan as you go now keeps a listing tab and opens a detail tab when needed."
         )
@@ -2272,14 +2499,14 @@ def main(argv: list[str] | None = None) -> int:
             f"{timestamp} INFO Pause requested. Finishing the current download.\n".encode(),
         )
 
-    is_profile_run = not args.setup_only and PROFILE_PATH.fullmatch(
-        urlsplit(args.url).path
-    )
-    is_history_run = not args.setup_only and HISTORY_PATH.fullmatch(
-        urlsplit(args.url).path
-    )
+    is_profile_run = not args.setup_only and is_profile
+    is_history_run = not args.setup_only and is_history
+    is_search_run = not args.setup_only and is_search
     is_pausable_run = bool(
-        is_profile_run or is_history_run or (not args.setup_only and args.thread)
+        is_profile_run
+        or is_history_run
+        or is_search_run
+        or (not args.setup_only and args.thread)
     )
     pause_file = (
         args.pause_file.expanduser() if args.pause_file and is_pausable_run else None

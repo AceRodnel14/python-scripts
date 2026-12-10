@@ -1564,3 +1564,203 @@ def test_x_launcher_history_mode_locks_as_you_go_enables_thread_and_checkpoint(
             assert "--scan-mode" not in flags
 
     asyncio.run(scenario())
+
+
+def test_normalize_search_target_adds_f_media_and_handles_emojis() -> None:
+    worker = twitter_posts_auto
+    raw_no_f = "https://x.com/search?q=from%3Acupidbbl+%F0%9F%90%B6&src=typed_query"
+    expected_dog = (
+        "https://x.com/search?q=from%3Acupidbbl+%F0%9F%90%B6&src=typed_query&f=media"
+    )
+    assert worker.normalize_target(raw_no_f) == expected_dog
+    assert worker.normalize_target(expected_dog) == expected_dog
+
+    raw_two_emojis = (
+        "https://x.com/search?q=from%3Acupidbbl+%F0%9F%90%B6%F0%9F%AB%A7"
+        "&src=typed_query&f=media"
+    )
+    assert worker.normalize_target(raw_two_emojis) == raw_two_emojis
+
+    # Literal unencoded emojis and non-media f= tab are both normalized to f=media.
+    raw_literal = (
+        "https://twitter.com/search?q=from:cupidbbl 🐶🫧&src=typed_query&f=live"
+    )
+    assert worker.normalize_target(raw_literal) == raw_two_emojis
+
+    q1 = worker.search_query(expected_dog)
+    q2 = worker.search_query(raw_two_emojis)
+    assert q1 == "from:cupidbbl 🐶"
+    assert q2 == "from:cupidbbl 🐶🫧"
+    assert worker.is_search_url(raw_no_f)
+    assert worker.search_key(q1) != worker.search_key(q2)
+    assert "from:cupidbbl 🐶🫧" in worker.format_target_label(raw_two_emojis)
+
+    with pytest.raises(ValueError, match="q="):
+        worker.normalize_target("https://x.com/search?f=media")
+    with pytest.raises(ValueError, match="q="):
+        worker.normalize_target("https://x.com/search?q=+++&f=media")
+
+
+def test_search_media_posts_scans_photo_and_video_tiles_across_authors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = twitter_posts_auto
+
+    class FakeLocator:
+        def __init__(self, hrefs: list[str] | None = None) -> None:
+            self._hrefs = hrefs or []
+            self.first = self
+
+        def or_(self, _other: object) -> "FakeLocator":
+            return self
+
+        def wait_for(self, **_kwargs: object) -> None:
+            return None
+
+        def evaluate_all(self, _script: str) -> list[str]:
+            return list(self._hrefs)
+
+    class FakePage:
+        def __init__(self, hrefs: list[str]) -> None:
+            self._hrefs = hrefs
+
+        def locator(self, _selector: str) -> FakeLocator:
+            return FakeLocator(self._hrefs)
+
+        def get_by_text(self, _pattern: object) -> FakeLocator:
+            return FakeLocator()
+
+        def evaluate(self, _script: str) -> None:
+            return None
+
+    hrefs = [
+        "https://x.com/Alice/status/101/photo/1",
+        "https://x.com/Bob/status/102/video/1",
+        "https://x.com/Alice/status/101/photo/1",  # duplicate
+        "https://x.com/Carol/status/103/photo/1",
+    ]
+    opened: list[str] = []
+    monkeypatch.setattr(
+        worker,
+        "open_target",
+        lambda _page, url, _timeout, _login: opened.append(url),
+    )
+    monkeypatch.setattr(
+        worker,
+        "scroll_batches",
+        lambda _page, read_fn, _pause: iter([read_fn()]),
+    )
+
+    search_url = (
+        "https://x.com/search?q=from%3Acupidbbl+%F0%9F%90%B6&src=typed_query&f=media"
+    )
+    args_both = Namespace(media_type="both", timeout=10, login_timeout=10)
+    progress = worker.RunProgress(search_url, tmp_path / "summary.txt")
+    results = list(
+        worker.search_media_posts(
+            FakePage(hrefs), search_url, args_both, lambda: False, progress
+        )
+    )
+    assert opened == [search_url]
+    assert [(r.url, r.tile, r.kinds) for r in results] == [
+        (
+            "https://x.com/Alice/status/101",
+            "https://x.com/Alice/status/101/photo/1",
+            ("photo",),
+        ),
+        (
+            "https://x.com/Bob/status/102",
+            "https://x.com/Bob/status/102/video/1",
+            ("video",),
+        ),
+        (
+            "https://x.com/Carol/status/103",
+            "https://x.com/Carol/status/103/photo/1",
+            ("photo",),
+        ),
+    ]
+
+    args_videos = Namespace(media_type="videos", timeout=10, login_timeout=10)
+    video_only = list(
+        worker.search_media_posts(
+            FakePage(hrefs), search_url, args_videos, lambda: False, progress
+        )
+    )
+    assert [r.url for r in video_only] == ["https://x.com/Bob/status/102"]
+
+
+def test_x_launcher_search_url_with_emojis_updates_f_media_and_enables_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(twitter_auto.ig_auto, "load_dotenv_dict", lambda _path: {})
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader, "DEFAULT_STATE_DIR", tmp_path
+    )
+
+    raw_no_f = "https://x.com/search?q=from%3Acupidbbl+%F0%9F%90%B6&src=typed_query"
+    norm_dog = (
+        "https://x.com/search?q=from%3Acupidbbl+%F0%9F%90%B6&src=typed_query&f=media"
+    )
+    raw_two_emojis = (
+        "https://x.com/search?q=from%3Acupidbbl+%F0%9F%90%B6%F0%9F%AB%A7"
+        "&src=typed_query&f=media"
+    )
+    raw_literal = "https://x.com/search?q=from:cupidbbl 🐶🫧&src=typed_query"
+
+    cp_path = twitter_posts_auto.search_checkpoint_path("from:cupidbbl 🐶")
+    cp_path.write_text(
+        json.dumps({"posts": {}, "media": {"501": None, "502": []}}),
+        encoding="utf-8",
+    )
+
+    app = twitter_auto.TwitterAutoApp(tmp_path, initial_url=raw_no_f)
+
+    async def scenario() -> None:
+        async with app.run_test(size=(110, 40)) as pilot:
+            await pilot.pause()
+            assert not app.query_one("#start", Button).disabled
+            assert app.query_one("#scan-source", Select).disabled
+            assert not app.query_one("#scan-mode", Select).disabled
+            assert app.query_one("#include-reposts", Checkbox).disabled
+            assert not app.query_one("#follow-thread", Checkbox).disabled
+            assert not app.query_one("#checkpoint-controls").has_class("hidden")
+            assert str(app.query_one("#start", Button).label) == "Resume"
+            assert "Search progress (both) · 1 completed · 1 to check" in str(
+                app.query_one("#checkpoint-info", Static).render()
+            )
+            note = str(app.query_one("#url-note", Static).render())
+            assert "from:cupidbbl 🐶" in note
+            assert "f=media" in note
+
+            app.query_one("#scan-mode", Select).value = "full-first"
+            app.query_one("#follow-thread", Checkbox).value = True
+            app.query_one("#fresh-cb", Checkbox).value = True
+            await pilot.pause()
+            url, flags = app._read_setup()
+            assert url == norm_dog
+            assert "--scan-mode" in flags and "full-first" in flags
+            assert "--thread" in flags
+            assert "--fresh" in flags
+
+            # Switch to percent-encoded two-emoji search URL
+            app.query_one("#url-input", Input).value = raw_two_emojis
+            await pilot.pause()
+            url2, _ = app._read_setup()
+            assert url2 == raw_two_emojis
+            assert "from:cupidbbl 🐶🫧" in str(
+                app.query_one("#url-note", Static).render()
+            )
+            assert "No saved search progress yet." in str(
+                app.query_one("#checkpoint-info", Static).render()
+            )
+
+            # Switch to literal unencoded emoji URL
+            app.query_one("#url-input", Input).value = raw_literal
+            await pilot.pause()
+            url3, _ = app._read_setup()
+            assert url3 == raw_two_emojis
+            assert "Updated URL (f=media)" in str(
+                app.query_one("#url-note", Static).render()
+            )
+
+    asyncio.run(scenario())

@@ -1,6 +1,6 @@
 # Jira worklog export
 
-Use Python 3.11 or newer and uv. Run the examples from the repository root. The `jira` dependency group provides the exporter and Streamlit viewer dependencies.
+Use Python 3.11 or newer and uv. Dependencies are declared in [`pyproject.toml`](pyproject.toml). Run from inside `jira_worklog_export/` (`uv run python export.py`, `uv run streamlit run view.py`) or from the repository root with `--package jira-worklog-export`.
 
 ## Configuration
 
@@ -22,8 +22,8 @@ Copy [`config.example.json`](config.example.json) to `config.json` in this direc
 [`export.py`](export.py) retrieves worklogs across the configured date range and writes `generated_<start>_<end>.csv` beside the config. It replaces the report after all Jira pages have been retrieved successfully.
 
 ```sh
-uv run --no-dev --group jira python jira_worklog_export/export.py
-uv run --no-dev --group jira python jira_worklog_export/export.py --config "./jira_worklog_export/config.json"
+uv run --package jira-worklog-export python jira_worklog_export/export.py
+uv run --package jira-worklog-export python jira_worklog_export/export.py --config "./jira_worklog_export/config.json"
 ```
 
 | Argument | Required | Behavior |
@@ -36,11 +36,11 @@ uv run --no-dev --group jira python jira_worklog_export/export.py --config "./ji
 [`view.py`](view.py) opens the CSV named in the config and renders a weekly hours chart and table. Use **Previous Week** and **Next Week** to change weeks.
 
 ```sh
-uv run --no-dev --group jira streamlit run jira_worklog_export/view.py
-uv run --no-dev --group jira streamlit run jira_worklog_export/view.py -- --config "./jira_worklog_export/config.json"
+uv run --package jira-worklog-export streamlit run jira_worklog_export/view.py
+uv run --package jira-worklog-export streamlit run jira_worklog_export/view.py -- --config "./jira_worklog_export/config.json"
 ```
 
 | Argument | Required | Behavior |
 | --- | --- | --- |
 | `--config FILE` | No | Path to the viewer’s JSON configuration. Pass this after Streamlit’s `--` separator. |
-| `-h`, `--help` | No | Show the app’s arguments with `uv run --no-dev --group jira python jira_worklog_export/view.py --help`. |
+| `-h`, `--help` | No | Show the app’s arguments with `uv run --package jira-worklog-export python jira_worklog_export/view.py --help`. |

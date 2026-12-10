@@ -1,14 +1,14 @@
 # List files
 
-These tools display file listings in a Textual terminal UI. Run from the repository root with Python 3.11 or newer and uv. The `textual` dependency group provides the TUI.
+These tools display file listings in a Textual terminal UI. Dependencies are declared in [`pyproject.toml`](pyproject.toml). Run from inside `list_files/` (`uv run python ...`) or from the repository root with `--package list-files`.
 
 ## List files by date
 
 [`list_files_by_date.py`](list_files_by_date.py) scans a directory and sorts files from oldest to newest. Creation sorting uses the modification time when the filesystem lacks a creation timestamp.
 
 ```sh
-uv run --no-dev --group textual python list_files/list_files_by_date.py --dir "./photos"
-uv run --no-dev --group textual python list_files/list_files_by_date.py --dir "./photos" -n 3 --modified
+uv run --package list-files python list_files/list_files_by_date.py --dir "./photos"
+uv run --package list-files python list_files/list_files_by_date.py --dir "./photos" -n 3 --modified
 ```
 
 | Argument | Required | Behavior |
@@ -26,7 +26,7 @@ Use `^` and `V` to jump to the top or bottom. Use `[` and `]` to shrink or expan
 [`list_files_side_by_side.py`](list_files_side_by_side.py) compares names across two to four directories. Each input gets a column. The view lists immediate folders first, then files, with names sorted alphabetically.
 
 ```sh
-uv run --no-dev --group textual python list_files/list_files_side_by_side.py "./source" "./backup"
+uv run --package list-files python list_files/list_files_side_by_side.py "./source" "./backup"
 ```
 
 | Argument | Required | Behavior |
