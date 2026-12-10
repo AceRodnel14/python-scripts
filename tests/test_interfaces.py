@@ -6,10 +6,11 @@ from pathlib import Path
 
 import pytest
 from streamlit.testing.v1 import AppTest
-from textual.widgets import Collapsible, DataTable
+from textual.widgets import Button, Collapsible, DataTable, Static
 
 from list_files.list_files_by_date import FileListerApp
 from list_files.list_files_side_by_side import DirCompare
+from media_metadata.v2 import check_media_compliance
 from media_metadata.v2._patterns import FilenameMatch
 from media_metadata.v2.check_media_compliance import (
     AuditReport,
@@ -73,6 +74,7 @@ def test_textual_file_views_mount(tmp_path: Path) -> None:
             ],
         )
         async with ComplianceApp(report).run_test() as pilot:
+            await pilot.pause()
             section = pilot.app.query_one("#section_pattern_non_compliant", Collapsible)
             assert section.collapsed is True
             await pilot.press("e")
@@ -80,7 +82,115 @@ def test_textual_file_views_mount(tmp_path: Path) -> None:
             await pilot.press("c")
             assert section.collapsed is True
 
+            # Fix button is visible because there is 1 timestamp-mismatch file
+            btn = pilot.app.query_one("#fix_timestamps_btn", Button)
+            assert not btn.disabled
+            assert "1 timestamp-only issue(s)" in str(btn.label)
+
     asyncio.run(mount())
+
+
+def test_compliance_app_fix_button_updates_without_rescan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "260102 photo.jpg"
+    target.write_bytes(b"fixture")
+
+    called: list[int] = []
+
+    def fake_write_batch(executable, items, batch_size=25, on_progress=None):
+        called.append(len(items))
+        if on_progress is not None:
+            on_progress(1, 1, 1, 0, target.name)
+        return [(target, True, None)]
+
+    monkeypatch.setattr(
+        check_media_compliance, "write_timestamps_batch", fake_write_batch
+    )
+
+    report = AuditReport(
+        directories=[tmp_path],
+        executable="/usr/bin/exiftool",
+        pattern_source="pattern.json",
+        items=[
+            FileAudit(
+                path=target,
+                reason="partial_timestamp_mismatch",
+                filename_match=FilenameMatch(
+                    matched=True,
+                    pattern=r"^(\d{6})\s+.*",
+                    raw_value="260102",
+                    timestamp=datetime(2026, 1, 2),
+                    precision="date",
+                ),
+                tag_checks=(
+                    TagCheck(
+                        tag="EXIF:DateTimeOriginal",
+                        raw_value="2026:01:02 10:00:00",
+                        normalized="2026-01-02 10:00:00",
+                        matches=True,
+                    ),
+                    TagCheck(
+                        tag="EXIF:ModifyDate",
+                        raw_value="2026:01:05 10:00:00",
+                        normalized="2026-01-05 10:00:00",
+                        matches=False,
+                    ),
+                ),
+            ),
+        ],
+    )
+
+    async def scenario() -> None:
+        async with ComplianceApp(report).run_test(size=(110, 35)) as pilot:
+            await pilot.pause()
+            btn = pilot.app.query_one("#fix_timestamps_btn", Button)
+            assert "Update 1 timestamp issue(s) with ExifTool" in str(btn.label)
+            await pilot.click("#fix_timestamps_btn")
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+            assert called == [1]
+            assert btn.disabled is True
+            assert "Updated 1/1 (failed: 0)" in str(btn.label)
+            progress = str(pilot.app.query_one("#progress_box", Static).render())
+            assert "ExifTool update finished: 1/1 updated, 0 failed" in progress
+            assert "no rescan performed" in progress
+
+    asyncio.run(scenario())
+
+
+def test_compliance_app_live_scan_populates_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "260102 photo.jpg"
+    target.write_bytes(b"fixture")
+
+    def fake_read_all(executable, paths, batch_size=50, on_progress=None):
+        if on_progress is not None:
+            on_progress(1, 1, target.name)
+        return {
+            target.resolve(): ({"EXIF:DateTimeOriginal": "2026:01:02 10:00:00"}, None)
+        }
+
+    monkeypatch.setattr(check_media_compliance, "read_all_timestamps", fake_read_all)
+
+    async def scenario() -> None:
+        app = ComplianceApp(
+            directories=[tmp_path],
+            executable="/usr/bin/exiftool",
+            patterns=check_media_compliance.BUILTIN_PATTERNS,
+            pattern_source="pattern.json",
+        )
+        async with app.run_test(size=(110, 35)) as pilot:
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+            assert pilot.app.report is not None
+            assert pilot.app.report.compliant_count == 1
+            assert pilot.app.query_one("#progress_box", Static).has_class("hidden")
+            assert pilot.app.query_one("#actions_bar").has_class("hidden")
+            assert pilot.app.query_one("#section_compliant", Collapsible)
+
+    asyncio.run(scenario())
 
 
 def test_streamlit_view_renders_fixture_report(

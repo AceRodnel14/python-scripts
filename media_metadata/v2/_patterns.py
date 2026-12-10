@@ -3,7 +3,7 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -28,6 +28,8 @@ class FilenameMatch:
     raw_value: str | None = None
     timestamp: datetime | None = None
     precision: Literal["date", "datetime"] | None = None
+    utc_timestamp: datetime | None = None
+    tz_offset_minutes: int | None = None
 
 
 def load_patterns_with_source() -> tuple[list[FilenamePattern], Path | None]:
@@ -62,7 +64,9 @@ def _format_has_time(fmt: str) -> bool:
     return any(token in fmt for token in _TIME_DIRECTIVES)
 
 
-def _parse_with_format(value: str, fmt: str) -> tuple[datetime, bool] | None:
+def _parse_with_format(
+    value: str, fmt: str
+) -> tuple[datetime, bool, datetime | None, int | None] | None:
     candidate_formats = [fmt]
     # Tolerate legacy pattern.json typo "%Y-%m-%dT%H%M%S%Z" for literal trailing "Z".
     if fmt.endswith("%Z"):
@@ -89,8 +93,18 @@ def _parse_with_format(value: str, fmt: str) -> tuple[datetime, bool] | None:
                 parsed = datetime.strptime(candidate_val, candidate_fmt)
             except ValueError:
                 continue
+            utc_dt: datetime | None = None
+            tz_offset_minutes: int | None = None
+            is_z_only = candidate_val.endswith("Z")
+            if parsed.tzinfo is not None:
+                offset = parsed.utcoffset()
+                if offset is not None and not is_z_only:
+                    tz_offset_minutes = int(offset.total_seconds() // 60)
+                utc_dt = parsed.astimezone(UTC).replace(tzinfo=None, microsecond=0)
+            elif candidate_fmt.endswith("Z") and is_z_only:
+                utc_dt = parsed.replace(tzinfo=None, microsecond=0)
             normalized = parsed.replace(tzinfo=None, microsecond=0)
-            return normalized, has_time
+            return normalized, has_time, utc_dt, tz_offset_minutes
     return None
 
 
@@ -100,8 +114,10 @@ def parse_filename_timestamp(
     """Match filename against patterns and parse its expected date or timestamp.
 
     Trailing suffixes like `_1` or `(1)` are ignored by the regexes; fractional
-    seconds and timezone indicators (`Z`, `+0800`, etc.) are stripped so full
-    timestamps normalize to naive second precision (`YYYY-MM-DD HH:MM:SS`).
+    seconds are truncated so full timestamps normalize to second precision.
+    When an explicit timezone (`Z`, `+0800`, `+08:00`, etc.) is present, its
+    UTC instant and offset are preserved alongside the wall-clock timestamp so
+    QuickTime/MP4 UTC header atoms can be compared accurately.
     """
     for pat in patterns:
         match = pat["regex"].match(filename)
@@ -113,13 +129,15 @@ def parse_filename_timestamp(
         for fmt in formats:
             parsed = _parse_with_format(raw_value, fmt)
             if parsed is not None:
-                dt, has_time = parsed
+                dt, has_time, utc_dt, tz_offset_minutes = parsed
                 return FilenameMatch(
                     matched=True,
                     pattern=pat["regex"].pattern,
                     raw_value=raw_value,
                     timestamp=dt,
                     precision="datetime" if has_time else "date",
+                    utc_timestamp=utc_dt,
+                    tz_offset_minutes=tz_offset_minutes,
                 )
 
         # Support legacy pattern.json entries with empty formats for YYMMDD prefixes.

@@ -3,8 +3,11 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Sequence
-from datetime import datetime
+import tempfile
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 TIMESTAMP_FORMAT = "%Y:%m:%d %H:%M:%S"
@@ -25,12 +28,64 @@ ALL_TIMESTAMP_FIELDS = (
     "TrackModifyDate",
 )
 _IGNORED_JSON_TAGS = {"SourceFile", "ExifToolVersion", "Warning", "Error"}
+_EXIF_ARGFILE_MARKER = "=md="
+_CORE_WRITE_BASE_TAGS = {
+    "DateTimeOriginal",
+    "CreateDate",
+    "CreationTime",
+    "ModifyDate",
+    "TrackCreateDate",
+    "TrackModifyDate",
+    "MediaCreateDate",
+    "MediaModifyDate",
+    "FileModifyDate",
+}
 _EXIF_DATETIME_RE = re.compile(
     r"^\s*(\d{4})[:-](\d{2})[:-](\d{2})"
     r"(?:[ T](\d{2}):(\d{2}):(\d{2}))?"
     r"(?:\.\d+)?"
-    r"(?:\s*(?:Z|[+-]\d{2}:?\d{2}|UTC|GMT|DST))?\s*$"
+    r"(?:\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2}|DST))?\s*$"
 )
+_QUICKTIME_UTC_BASE_TAGS = frozenset(
+    {
+        "CreateDate",
+        "ModifyDate",
+        "MediaCreateDate",
+        "MediaModifyDate",
+        "TrackCreateDate",
+        "TrackModifyDate",
+    }
+)
+_QUICKTIME_ONLY_BASE_TAGS = frozenset(
+    {
+        "MediaCreateDate",
+        "MediaModifyDate",
+        "TrackCreateDate",
+        "TrackModifyDate",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ParsedExifTimestamp:
+    naive: datetime
+    has_time: bool
+    utc: datetime | None = None
+    tz_offset_minutes: int | None = None
+
+
+def is_quicktime_utc_tag(tag_name: str) -> bool:
+    """Return True when tag_name is an MP4/QuickTime header atom stored in UTC."""
+    clean = tag_name.split("[", 1)[0].strip()
+    if ":" in clean:
+        group, base = clean.rsplit(":", 1)
+        if base in _QUICKTIME_UTC_BASE_TAGS and (
+            group == "QuickTime" or group.startswith("Track")
+        ):
+            return True
+    else:
+        base = clean
+    return base in _QUICKTIME_ONLY_BASE_TAGS
 
 
 def load_dotenv(path: Path | None = None) -> dict[str, str]:
@@ -127,31 +182,65 @@ def run_exiftool(
     return result
 
 
+def _parse_tz_offset_minutes(token: str | None) -> int | None:
+    if not token or token == "DST":
+        return None
+    if token in ("Z", "UTC", "GMT"):
+        return 0
+    sign = 1 if token[0] == "+" else -1
+    digits = token[1:].replace(":", "")
+    hours, minutes = int(digits[:2]), int(digits[2:4])
+    if hours > 23 or minutes > 59:
+        return None
+    return sign * (hours * 60 + minutes)
+
+
+def parse_exif_timestamp_details(raw: str) -> ParsedExifTimestamp | None:
+    """Parse an ExifTool timestamp into wall-clock datetime plus optional UTC instant."""
+    match = _EXIF_DATETIME_RE.match(raw)
+    if not match:
+        return None
+    year, month, day, hour, minute, second, tz_token = match.groups()
+    try:
+        if hour is None:
+            return ParsedExifTimestamp(
+                naive=datetime(int(year), int(month), int(day)),
+                has_time=False,
+            )
+        naive = datetime(
+            int(year),
+            int(month),
+            int(day),
+            int(hour),
+            int(minute),
+            int(second),
+        )
+    except ValueError:
+        return None
+
+    offset_minutes = _parse_tz_offset_minutes(tz_token)
+    utc_dt = (
+        naive - timedelta(minutes=offset_minutes)
+        if offset_minutes is not None
+        else None
+    )
+    return ParsedExifTimestamp(
+        naive=naive,
+        has_time=True,
+        utc=utc_dt,
+        tz_offset_minutes=offset_minutes,
+    )
+
+
 def parse_exif_timestamp(raw: str) -> tuple[datetime, bool] | None:
     """Parse an ExifTool timestamp to naive datetime (second precision), ignoring TZ.
 
     Returns (datetime, has_time) or None when empty, zeroed, or invalid.
     """
-    match = _EXIF_DATETIME_RE.match(raw)
-    if not match:
+    parsed = parse_exif_timestamp_details(raw)
+    if parsed is None:
         return None
-    year, month, day, hour, minute, second = match.groups()
-    try:
-        if hour is None:
-            return datetime(int(year), int(month), int(day)), False
-        return (
-            datetime(
-                int(year),
-                int(month),
-                int(day),
-                int(hour),
-                int(minute),
-                int(second),
-            ),
-            True,
-        )
-    except ValueError:
-        return None
+    return parsed.naive, parsed.has_time
 
 
 def _extract_entry_timestamps(
@@ -239,16 +328,186 @@ def _read_timestamp_batch(
 
 
 def read_all_timestamps(
-    executable: str, paths: Sequence[Path], batch_size: int = 50
+    executable: str,
+    paths: Sequence[Path],
+    batch_size: int = 50,
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> dict[Path, tuple[dict[str, str], str | None]]:
     """Read all embedded media timestamp attributes for each path in batches."""
     results: dict[Path, tuple[dict[str, str], str | None]] = {}
     ordered = list(paths)
+    total = len(ordered)
     step = max(1, batch_size)
-    for start in range(0, len(ordered), step):
+    for start in range(0, total, step):
         batch = ordered[start : start + step]
         results.update(_read_timestamp_batch(executable, batch))
+        if on_progress is not None:
+            done = min(start + len(batch), total)
+            on_progress(done, total, batch[-1].name)
     return results
+
+
+def _split_marker_blocks(text: str) -> list[list[str]]:
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        if line.startswith(_EXIF_ARGFILE_MARKER):
+            blocks.append(current)
+            current = []
+        else:
+            stripped = line.strip()
+            if stripped:
+                current.append(stripped)
+    return blocks
+
+
+def _format_write_timestamp(
+    timestamp: datetime, tz_offset_minutes: int | None
+) -> tuple[str, str]:
+    """Return (exiftool_stamp_with_offset, offset_str) matching mediadownloader."""
+    if tz_offset_minutes is not None:
+        tz = timezone(timedelta(minutes=tz_offset_minutes))
+        aware = timestamp.replace(tzinfo=tz)
+    else:
+        aware = timestamp.astimezone()
+    raw_offset = aware.strftime("%z")
+    offset = f"{raw_offset[:3]}:{raw_offset[3:5]}"
+    return aware.strftime(TIMESTAMP_FORMAT) + offset, offset
+
+
+def _write_timestamp_argfile_batch(
+    executable: str,
+    batch: Sequence[
+        tuple[Path, datetime, Sequence[str]]
+        | tuple[Path, datetime, Sequence[str], int | None]
+    ],
+) -> list[tuple[Path, bool, str | None]]:
+    lines: list[str] = []
+    for index, item in enumerate(batch):
+        path = item[0]
+        timestamp = item[1]
+        extra_tags = item[2]
+        tz_offset_minutes = item[3] if len(item) > 3 else None
+        ts, offset = _format_write_timestamp(timestamp, tz_offset_minutes)
+        lines.extend(
+            [
+                "-m",
+                "-overwrite_original",
+                "-api",
+                "QuickTimeUTC=1",
+                f"-AllDates={ts}",
+                f"-CreationTime={ts}",
+                f"-ModifyDate={ts}",
+                f"-OffsetTime*={offset}",
+                f"-TrackCreateDate={ts}",
+                f"-TrackModifyDate={ts}",
+                f"-MediaCreateDate={ts}",
+                f"-MediaModifyDate={ts}",
+                f"-QuickTime:CreationDate={ts}",
+                f"-QuickTime:ContentCreateDate={ts}",
+                f"-FileModifyDate={ts}",
+            ]
+        )
+        seen_extra: set[str] = set()
+        for raw_tag in extra_tags:
+            tag = raw_tag.split("[", 1)[0].strip()
+            base = tag.rsplit(":", 1)[-1]
+            if not tag or base in _CORE_WRITE_BASE_TAGS or tag in seen_extra:
+                continue
+            if tag in ("QuickTime:CreationDate", "QuickTime:ContentCreateDate"):
+                continue
+            seen_extra.add(tag)
+            lines.append(f"-{tag}={ts}")
+        lines.extend(
+            [
+                "-echo3",
+                f"{_EXIF_ARGFILE_MARKER} {index}",
+                "-echo4",
+                f"{_EXIF_ARGFILE_MARKER} {index}",
+                str(path),
+            ]
+        )
+        if index < len(batch) - 1:
+            lines.append("-execute")
+
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", suffix=".args", delete=False
+    ) as argfile:
+        argfile.write("\n".join(lines) + "\n")
+        argfile_path = argfile.name
+
+    try:
+        result = run_exiftool(
+            executable,
+            "-charset",
+            "filename=utf8",
+            "-@",
+            argfile_path,
+            check=False,
+        )
+    finally:
+        with suppress(OSError):
+            os.unlink(argfile_path)
+
+    out_blocks = _split_marker_blocks(result.stdout)
+    err_blocks = _split_marker_blocks(result.stderr)
+    outcomes: list[tuple[Path, bool, str | None]] = []
+    for index, item in enumerate(batch):
+        path = item[0]
+        out = out_blocks[index] if index < len(out_blocks) else []
+        err = err_blocks[index] if index < len(err_blocks) else []
+        errors = [line for line in err if line.startswith("Error")]
+        updated = any(
+            "files updated" in line and not line.startswith("0") for line in out
+        ) or any("files unchanged" in line and not line.startswith("0") for line in out)
+        if updated and not errors:
+            outcomes.append((path, True, None))
+        elif errors:
+            outcomes.append((path, False, "; ".join(errors)))
+        else:
+            detail = (
+                "; ".join(out + err)
+                or result.stderr.strip()[:300]
+                or f"ExifTool did not update the file (exit {result.returncode})"
+            )
+            outcomes.append((path, False, detail))
+    return outcomes
+
+
+def write_timestamps_batch(
+    executable: str,
+    items: Sequence[
+        tuple[Path, datetime, Sequence[str]]
+        | tuple[Path, datetime, Sequence[str], int | None]
+    ],
+    batch_size: int = 25,
+    on_progress: Callable[[int, int, int, int, str], None] | None = None,
+) -> list[tuple[Path, bool, str | None]]:
+    """Update embedded timestamps for many files using batched ExifTool argfiles."""
+    ordered = list(items)
+    total = len(ordered)
+    step = max(1, batch_size)
+    outcomes: list[tuple[Path, bool, str | None]] = []
+    updated_count = 0
+    failed_count = 0
+    for start in range(0, total, step):
+        batch = ordered[start : start + step]
+        batch_results = _write_timestamp_argfile_batch(executable, batch)
+        outcomes.extend(batch_results)
+        batch_ok = sum(1 for _, ok, _ in batch_results if ok)
+        batch_fail = len(batch_results) - batch_ok
+        updated_count += batch_ok
+        failed_count += batch_fail
+        if on_progress is not None:
+            done = min(start + len(batch), total)
+            first_error = next((err for _, ok, err in batch_results if not ok), None)
+            detail = (
+                f"{batch[-1][0].name} (batch error: {first_error})"
+                if first_error
+                else batch[-1][0].name
+            )
+            on_progress(done, total, updated_count, failed_count, detail)
+    return outcomes
 
 
 def read_timestamp(executable: str, path: Path) -> datetime | None:

@@ -7,14 +7,22 @@ from pathlib import Path
 
 import pytest
 
-from media_metadata.v2._exiftool import find_exiftool, parse_exif_timestamp
+from media_metadata.v2._exiftool import (
+    find_exiftool,
+    parse_exif_timestamp,
+    write_timestamps_batch,
+)
 from media_metadata.v2._patterns import (
     load_patterns_with_source,
     parse_filename_timestamp,
 )
 from media_metadata.v2.check_media_compliance import (
+    MAX_PROGRESS_LINES,
     audit_directories,
+    build_fix_tasks,
+    evaluate_file_metadata,
     format_audit_entry,
+    format_progress_lines,
 )
 from media_metadata.v2.convert_jpg_to_webp import copy_webp
 
@@ -199,6 +207,15 @@ def test_bundled_pattern_json_parses_all_forms(
     assert m3.matched and m3.precision == "datetime"
     assert m3.timestamp == datetime(2026, 1, 2, 12, 34, 56)
 
+    for platform_name in (
+        "__maayaa_my_--instagram--_2026-12-04T215259+0800_0.jpg",
+        "__user_--x--_2026-12-04T215259+0800_1.mp4",
+        "__user_--reddit--_2026-12-04T215259.123Z_0.png",
+    ):
+        mp = parse_filename_timestamp(platform_name, patterns)
+        assert mp.matched and mp.precision == "datetime"
+        assert mp.timestamp == datetime(2026, 12, 4, 21, 52, 59)
+
     for name in (
         "260102 photo.jpg",
         "260102-photo_1.jpg",
@@ -343,3 +360,178 @@ print(json.dumps(out))
         report.by_reason("pattern_non_compliant")[0], show_parent=False
     )
     assert "\\[bad]" in rendered
+
+    # Timestamp-fixable items include missing, full mismatch, and partial mismatch only.
+    fixable_names = [item.path.name for item in report.fixable_items]
+    assert fixable_names == sorted(
+        [f_missing.name, f_mismatch.name, f_partial.name], key=str.lower
+    )
+    tasks = build_fix_tasks(report.fixable_items)
+    assert len(tasks) == 3
+    partial_task = next(t for t in tasks if t[0].name == f_partial.name)
+    assert partial_task[2] == ("QuickTime:ModifyDate",)
+
+
+def test_format_progress_lines_caps_at_max_lines() -> None:
+    lines = [f"step {i}" for i in range(25)]
+    rendered = format_progress_lines("Progress header", lines)
+    split = rendered.splitlines()
+    assert len(split) == MAX_PROGRESS_LINES
+    assert "Progress header" in split[0]
+    assert "step 24" in split[-1]
+    assert "step 0" not in rendered
+
+
+def test_write_timestamps_batch_updates_tags_and_reports_failures(
+    tmp_path: Path,
+) -> None:
+    good = tmp_path / "260102_ok.mp4"
+    bad = tmp_path / "260102_fail.jpg"
+    good.write_bytes(b"ok")
+    bad.write_bytes(b"bad")
+
+    recorded = tmp_path / "argfile_copy.txt"
+    program = tmp_path / "argfile_exiftool.py"
+    program.write_text(
+        f"""
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+argfile = Path(args[args.index("-@") + 1])
+content = argfile.read_text(encoding="utf-8")
+Path({str(recorded)!r}).write_text(content, encoding="utf-8")
+blocks = content.split("\\n-execute\\n")
+for idx, block in enumerate(blocks):
+    lines = [line.strip() for line in block.splitlines() if line.strip()]
+    target = lines[-1]
+    if target.endswith("_fail.jpg"):
+        print("    0 image files updated")
+        print(f"=md= {{idx}}")
+        print("Error: Not a valid JPG", file=sys.stderr)
+        print(f"=md= {{idx}}", file=sys.stderr)
+    else:
+        print("    1 image files updated")
+        print(f"=md= {{idx}}")
+        print(f"=md= {{idx}}", file=sys.stderr)
+""",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        launcher = tmp_path / "argfile_exiftool.cmd"
+        launcher.write_text(f'@"{sys.executable}" "{program}" %*\n', encoding="utf-8")
+    else:
+        launcher = tmp_path / "argfile_exiftool"
+        launcher.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{program}" "$@"\n', encoding="utf-8"
+        )
+        launcher.chmod(0o700)
+
+    progress_events: list[tuple[int, int, int, int, str]] = []
+    outcomes = write_timestamps_batch(
+        str(launcher),
+        [
+            (
+                good,
+                datetime(2026, 1, 2, 12, 34, 56),
+                ("XMP-photoshop:DateCreated",),
+                480,
+            ),
+            (bad, datetime(2026, 1, 2, 0, 0, 0), (), 480),
+        ],
+        batch_size=2,
+        on_progress=lambda d, t, u, f, msg: progress_events.append((d, t, u, f, msg)),
+    )
+
+    assert outcomes[0] == (good, True, None)
+    assert outcomes[1][0] == bad and outcomes[1][1] is False
+    assert "Not a valid JPG" in (outcomes[1][2] or "")
+    assert progress_events == [
+        (2, 2, 1, 1, "260102_fail.jpg (batch error: Error: Not a valid JPG)")
+    ]
+
+    arg_text = recorded.read_text(encoding="utf-8")
+    for expected_flag in (
+        "QuickTimeUTC=1",
+        "-OffsetTime*=+08:00",
+        "-AllDates=2026:01:02 12:34:56+08:00",
+        "-CreationTime=2026:01:02 12:34:56+08:00",
+        "-TrackCreateDate=2026:01:02 12:34:56+08:00",
+        "-MediaCreateDate=2026:01:02 12:34:56+08:00",
+        "-QuickTime:CreationDate=2026:01:02 12:34:56+08:00",
+        "-FileModifyDate=2026:01:02 12:34:56+08:00",
+        "-XMP-photoshop:DateCreated=2026:01:02 12:34:56+08:00",
+    ):
+        assert expected_flag in arg_text
+
+
+def test_mp4_quicktime_utc_tags_match_offset_and_z_filenames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    patterns, _ = load_patterns_with_source()
+
+    # Exact case: +0800 filename with QuickTime/Track atoms stored in UTC (09:02:17)
+    # and UserData/XMP tags stored in local time with +08:00 (17:02:17+08:00).
+    mp4_plus8 = tmp_path / "rohyoonseo_--instagram--_2025-07-12T170217+0800_6.mp4"
+    fn_plus8 = parse_filename_timestamp(mp4_plus8.name, patterns)
+    assert fn_plus8.utc_timestamp == datetime(2025, 7, 12, 9, 2, 17)
+    assert fn_plus8.tz_offset_minutes == 480
+
+    valid_tags = {
+        "QuickTime:CreateDate": "2025:07:12 09:02:17",
+        "QuickTime:ModifyDate": "2025:07:12 09:02:17",
+        "Track1:MediaCreateDate": "2025:07:12 09:02:17",
+        "Track1:MediaModifyDate": "2025:07:12 09:02:17",
+        "Track1:TrackCreateDate": "2025:07:12 09:02:17",
+        "Track1:TrackModifyDate": "2025:07:12 09:02:17",
+        "UserData:DateTimeOriginal": "2025:07:12 17:02:17+08:00",
+        "XMP-exif:DateTimeOriginal": "2025:07:12 17:02:17+08:00",
+        "XMP-xmp:CreateDate": "2025:07:12 17:02:17+08:00",
+        "XMP-xmp:ModifyDate": "2025:07:12 17:02:17+08:00",
+    }
+    audit_ok = evaluate_file_metadata(mp4_plus8, fn_plus8, valid_tags, None)
+    assert audit_ok.reason == "compliant"
+
+    # A genuinely wrong QuickTime UTC timestamp still flags as partial mismatch.
+    wrong_tags = dict(valid_tags)
+    wrong_tags["QuickTime:CreateDate"] = "2025:07:12 10:00:00"
+    audit_bad = evaluate_file_metadata(mp4_plus8, fn_plus8, wrong_tags, None)
+    assert audit_bad.reason == "partial_timestamp_mismatch"
+
+    # Z (UTC) filename where UserData/XMP was written in +08:00 local time.
+    mp4_utc = tmp_path / "clip__2025-07-12T090217Z.mp4"
+    fn_utc = parse_filename_timestamp(mp4_utc.name, patterns)
+    assert (
+        evaluate_file_metadata(mp4_utc, fn_utc, valid_tags, None).reason == "compliant"
+    )
+
+    # YYMMDD video written at midnight +08:00 -> QuickTime UTC falls on prior UTC day.
+    mp4_yymmdd = tmp_path / "250712 clip.mp4"
+    fn_yymmdd = parse_filename_timestamp(mp4_yymmdd.name, patterns)
+    midnight_tags = {
+        "QuickTime:CreateDate": "2025:07:11 16:00:00",
+        "Track1:MediaCreateDate": "2025:07:11 16:00:00",
+        "UserData:DateTimeOriginal": "2025:07:12 00:00:00+08:00",
+    }
+    assert (
+        evaluate_file_metadata(mp4_yymmdd, fn_yymmdd, midnight_tags, None).reason
+        == "compliant"
+    )
+
+    # Z-only filename keeps wall-clock time (21:52:59) in PC local TZ when writing
+    # (tz_offset_minutes is None), and passes compliance when stamped in +08:00.
+    mp4_z_old = tmp_path / "__maayaa_my_--instagram--_2026-12-04T215259Z.mp4"
+    fn_z_old = parse_filename_timestamp(mp4_z_old.name, patterns)
+    assert fn_z_old.timestamp == datetime(2026, 12, 4, 21, 52, 59)
+    assert fn_z_old.tz_offset_minutes is None
+    z_written_as_plus8 = {
+        "QuickTime:CreateDate": "2026:12:04 13:52:59",
+        "Track1:MediaCreateDate": "2026:12:04 13:52:59",
+        "UserData:DateTimeOriginal": "2026:12:04 21:52:59+08:00",
+        "XMP-xmp:CreateDate": "2026:12:04 21:52:59+08:00",
+    }
+    assert (
+        evaluate_file_metadata(mp4_z_old, fn_z_old, z_written_as_plus8, None).reason
+        == "compliant"
+    )

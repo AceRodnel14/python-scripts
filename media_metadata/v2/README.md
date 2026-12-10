@@ -31,7 +31,7 @@ uv run --package media-metadata python media_metadata/v2/update_media_metadata.p
 
 ## Check pattern and timestamp compliance
 
-[`check_media_compliance.py`](check_media_compliance.py) opens a read-only Textual summary showing total compliant and non-compliant files grouped into clickable dropdowns by reason (pattern non-compliant, invalid filename date/timestamp, missing embedded timestamp, full or partial timestamp mismatch across embedded ExifTool attributes, and ExifTool read errors). `YYMMDD` filenames match on date only; complete timestamps compare up to the second while ignoring fractional seconds, timezones (`Z`, `+0800`, `+08:00`, etc.), and trailing suffixes like `_1` or `(1)`.
+[`check_media_compliance.py`](check_media_compliance.py) opens a Textual TUI that displays compact live scan progress (up to 10 lines), then shows a summary of compliant and non-compliant files grouped into clickable dropdowns by reason (pattern non-compliant, invalid filename date/timestamp, missing embedded timestamp, full or partial timestamp mismatch across embedded ExifTool attributes, and ExifTool read errors). `YYMMDD` filenames match on date only; complete timestamps compare up to the second while ignoring fractional seconds, timezones (`Z`, `+0800`, `+08:00`, etc.), and trailing suffixes like `_1` or `(1)`. When timestamp-only issues are found (missing, full mismatch, or partial mismatch on files with valid filename timestamps), an **Update timestamp issue(s) with ExifTool** button lets you batch-update those files in place with live progress (without rescanning afterwards).
 
 ```sh
 uv run --package media-metadata python media_metadata/v2/check_media_compliance.py --dir "./photos,./videos"

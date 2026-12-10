@@ -1,22 +1,25 @@
 import argparse
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import ClassVar, Literal
 
 from rich.markup import escape
 from textual.app import App, ComposeResult
-from textual.containers import VerticalScroll
-from textual.widgets import Collapsible, Footer, Header, Static
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import Button, Collapsible, Footer, Header, Static
 
 if __package__:
     from ._exiftool import (
+        ParsedExifTimestamp,
         find_exiftool,
-        parse_exif_timestamp,
+        is_quicktime_utc_tag,
+        parse_exif_timestamp_details,
         read_all_timestamps,
+        write_timestamps_batch,
     )
     from ._patterns import (
         FilenameMatch,
@@ -26,9 +29,12 @@ if __package__:
     )
 else:
     from _exiftool import (
+        ParsedExifTimestamp,
         find_exiftool,
-        parse_exif_timestamp,
+        is_quicktime_utc_tag,
+        parse_exif_timestamp_details,
         read_all_timestamps,
+        write_timestamps_batch,
     )
     from _patterns import (
         FilenameMatch,
@@ -39,16 +45,29 @@ else:
 
 logger = logging.getLogger(__name__)
 
+MAX_PROGRESS_LINES = 10
+
 BUILTIN_PATTERNS: list[FilenamePattern] = [
     {
-        "regex": re.compile(r"^(.*)=_=(\d{4}-\d{2}-\d{2}T\d{6}(?:\.\d{3})?Z).*"),
+        "regex": re.compile(
+            r"^(.*)=_=(\d{4}-\d{2}-\d{2}T\d{6}(?:\.\d{3})?(?:Z|[+-]\d{2}:?\d{2})).*"
+        ),
         "group": 2,
-        "formats": ["%Y-%m-%dT%H%M%S.%fZ", "%Y-%m-%dT%H%M%SZ"],
+        "formats": ["%Y-%m-%dT%H%M%S.%f%z", "%Y-%m-%dT%H%M%S%z"],
     },
     {
-        "regex": re.compile(r"^(.*)__(\d{4}-\d{2}-\d{2}T\d{6}(?:\.\d{3})?Z).*"),
+        "regex": re.compile(
+            r"^(.*)__(\d{4}-\d{2}-\d{2}T\d{6}(?:\.\d{3})?(?:Z|[+-]\d{2}:?\d{2})).*"
+        ),
         "group": 2,
-        "formats": ["%Y-%m-%dT%H%M%S.%fZ", "%Y-%m-%dT%H%M%SZ"],
+        "formats": ["%Y-%m-%dT%H%M%S.%f%z", "%Y-%m-%dT%H%M%S%z"],
+    },
+    {
+        "regex": re.compile(
+            r"^(.*)--[a-zA-Z0-9_]+--_(\d{4}-\d{2}-\d{2}T\d{6}(?:\.\d{3})?(?:Z|[+-]\d{2}:?\d{2})).*"
+        ),
+        "group": 2,
+        "formats": ["%Y-%m-%dT%H%M%S.%f%z", "%Y-%m-%dT%H%M%S%z"],
     },
     {
         "regex": re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2}).*"),
@@ -96,6 +115,10 @@ NON_COMPLIANT_REASONS: tuple[tuple[AuditReason, str], ...] = (
     ("exiftool_error", "ExifTool read error"),
 )
 
+TIMESTAMP_FIXABLE_REASONS: frozenset[AuditReason] = frozenset(
+    {"missing_timestamp", "timestamp_mismatch", "partial_timestamp_mismatch"}
+)
+
 
 @dataclass(frozen=True)
 class TagCheck:
@@ -117,6 +140,13 @@ class FileAudit:
     @property
     def is_compliant(self) -> bool:
         return self.reason == "compliant"
+
+    @property
+    def is_timestamp_fixable(self) -> bool:
+        return (
+            self.reason in TIMESTAMP_FIXABLE_REASONS
+            and self.filename_match.timestamp is not None
+        )
 
 
 @dataclass
@@ -141,6 +171,10 @@ class AuditReport:
     def non_compliant_count(self) -> int:
         return sum(1 for item in self.items if not item.is_compliant)
 
+    @property
+    def fixable_items(self) -> list[FileAudit]:
+        return [item for item in self.items if item.is_timestamp_fixable]
+
 
 def format_expected(fn_match: FilenameMatch) -> str:
     if fn_match.timestamp is None:
@@ -150,15 +184,67 @@ def format_expected(fn_match: FilenameMatch) -> str:
     return f"{fn_match.timestamp.strftime('%Y-%m-%d %H:%M:%S')} (timestamp)"
 
 
-def _compare_timestamp(
-    expected: datetime,
-    precision: Literal["date", "datetime"],
-    actual: datetime,
-    actual_has_time: bool,
+def _compare_tag_timestamp(
+    fn_match: FilenameMatch,
+    tag_name: str,
+    actual: ParsedExifTimestamp,
+    sibling_offsets: set[int],
 ) -> bool:
-    if precision == "date" or not actual_has_time:
-        return actual.date() == expected.date()
-    return actual == expected
+    assert fn_match.timestamp is not None
+    assert fn_match.precision is not None
+    expected = fn_match.timestamp
+
+    # 1. Direct wall-clock comparison (ignoring timezone, matching up to second / YYMMDD).
+    if fn_match.precision == "date" or not actual.has_time:
+        if actual.naive.date() == expected.date():
+            return True
+    elif actual.naive == expected:
+        return True
+
+    # 2. Exact UTC instant match when both filename and tag carry explicit timezones.
+    if (
+        fn_match.precision == "datetime"
+        and actual.has_time
+        and fn_match.utc_timestamp is not None
+        and actual.utc is not None
+        and actual.utc == fn_match.utc_timestamp
+    ):
+        return True
+
+    # 3. QuickTime/MP4/MOV header atoms store UTC with no timezone field.
+    if (
+        actual.has_time
+        and actual.tz_offset_minutes is None
+        and is_quicktime_utc_tag(tag_name)
+    ):
+        if (
+            fn_match.precision == "datetime"
+            and fn_match.utc_timestamp is not None
+            and actual.naive == fn_match.utc_timestamp
+        ):
+            return True
+
+        candidate_offsets = sorted(sibling_offsets)
+        if (
+            fn_match.tz_offset_minutes is not None
+            and fn_match.tz_offset_minutes not in candidate_offsets
+        ):
+            candidate_offsets.append(fn_match.tz_offset_minutes)
+        local_offset = actual.naive.replace(tzinfo=UTC).astimezone().utcoffset()
+        if local_offset is not None:
+            local_mins = int(local_offset.total_seconds() // 60)
+            if local_mins not in candidate_offsets:
+                candidate_offsets.append(local_mins)
+
+        for offset_mins in candidate_offsets:
+            shifted = actual.naive + timedelta(minutes=offset_mins)
+            if fn_match.precision == "date":
+                if shifted.date() == expected.date():
+                    return True
+            elif shifted == expected:
+                return True
+
+    return False
 
 
 def evaluate_file_metadata(
@@ -170,23 +256,27 @@ def evaluate_file_metadata(
     assert fn_match.timestamp is not None
     assert fn_match.precision is not None
 
-    tag_checks: list[TagCheck] = []
+    parsed_tags: list[tuple[str, str, ParsedExifTimestamp]] = []
     unparsed_tags: list[tuple[str, str]] = []
+    sibling_offsets: set[int] = set()
 
     for tag_name, raw_value in sorted(raw_tags.items()):
-        parsed = parse_exif_timestamp(raw_value)
+        parsed = parse_exif_timestamp_details(raw_value)
         if parsed is None:
             unparsed_tags.append((tag_name, raw_value))
             continue
-        actual_dt, has_time = parsed
+        parsed_tags.append((tag_name, raw_value, parsed))
+        if parsed.tz_offset_minutes is not None:
+            sibling_offsets.add(parsed.tz_offset_minutes)
+
+    tag_checks: list[TagCheck] = []
+    for tag_name, raw_value, parsed in parsed_tags:
         normalized = (
-            actual_dt.strftime("%Y-%m-%d %H:%M:%S")
-            if has_time
-            else actual_dt.strftime("%Y-%m-%d")
+            parsed.naive.strftime("%Y-%m-%d %H:%M:%S")
+            if parsed.has_time
+            else parsed.naive.strftime("%Y-%m-%d")
         )
-        matches = _compare_timestamp(
-            fn_match.timestamp, fn_match.precision, actual_dt, has_time
-        )
+        matches = _compare_tag_timestamp(fn_match, tag_name, parsed, sibling_offsets)
         tag_checks.append(
             TagCheck(
                 tag=tag_name,
@@ -253,9 +343,20 @@ def audit_directories(
     executable: str,
     patterns: Sequence[FilenamePattern],
     pattern_source: str = "built-in",
+    on_progress: Callable[[str, str], None] | None = None,
 ) -> AuditReport:
     resolved_dirs = [directory.resolve() for directory in directories]
+    if on_progress is not None:
+        on_progress(
+            "Listing files...",
+            f"Scanning {len(resolved_dirs)} directory(s) (non-recursive)",
+        )
     files = collect_files(resolved_dirs)
+    if on_progress is not None:
+        on_progress(
+            f"Checking filename patterns (0/{len(files)})...",
+            f"Found {len(files)} file(s)",
+        )
 
     parsed_matches: list[tuple[Path, FilenameMatch]] = []
     exif_targets: list[Path] = []
@@ -265,7 +366,26 @@ def audit_directories(
         if fn_match.matched and fn_match.timestamp is not None:
             exif_targets.append(file_path)
 
-    metadata_map = read_all_timestamps(executable, exif_targets) if exif_targets else {}
+    if on_progress is not None:
+        non_pat = len(files) - len(exif_targets)
+        on_progress(
+            f"Reading ExifTool metadata: 0/{len(exif_targets)} (0.0%)",
+            f"Pattern check done: {len(exif_targets)} matched, {non_pat} non-compliant",
+        )
+
+    def _exif_progress(done: int, total: int, latest_name: str) -> None:
+        if on_progress is not None:
+            pct = (done / total * 100.0) if total else 100.0
+            on_progress(
+                f"Reading ExifTool metadata: {done}/{total} ({pct:.1f}%)",
+                f"Checked {done}/{total} — {latest_name}",
+            )
+
+    metadata_map = (
+        read_all_timestamps(executable, exif_targets, on_progress=_exif_progress)
+        if exif_targets
+        else {}
+    )
 
     items: list[FileAudit] = []
     for file_path, fn_match in parsed_matches:
@@ -299,6 +419,27 @@ def audit_directories(
         pattern_source=pattern_source,
         items=items,
     )
+
+
+def build_fix_tasks(
+    items: Sequence[FileAudit],
+) -> list[tuple[Path, datetime, tuple[str, ...], int | None]]:
+    tasks: list[tuple[Path, datetime, tuple[str, ...], int | None]] = []
+    for item in items:
+        if not item.is_timestamp_fixable or item.filename_match.timestamp is None:
+            continue
+        mismatched_tags = tuple(
+            check.tag for check in item.tag_checks if not check.matches
+        )
+        tasks.append(
+            (
+                item.path,
+                item.filename_match.timestamp,
+                mismatched_tags,
+                item.filename_match.tz_offset_minutes,
+            )
+        )
+    return tasks
 
 
 def format_audit_entry(item: FileAudit, show_parent: bool) -> str:
@@ -363,12 +504,40 @@ def format_audit_entry(item: FileAudit, show_parent: bool) -> str:
     return "\n".join(lines)
 
 
+def format_progress_lines(header: str, log_lines: Sequence[str]) -> str:
+    """Format progress into at least 1 and at most MAX_PROGRESS_LINES lines."""
+    tail_limit = max(0, MAX_PROGRESS_LINES - 1)
+    tail = list(log_lines[-tail_limit:]) if tail_limit else []
+    rendered = [f"[b]{escape(header)}[/b]"]
+    rendered.extend(escape(line) for line in tail)
+    return "\n".join(rendered[:MAX_PROGRESS_LINES])
+
+
 class ComplianceApp(App[None]):
     CSS = """
     #summary_box {
         padding: 1 2;
         border: solid dodgerblue;
         margin-bottom: 1;
+    }
+
+    #progress_box {
+        padding: 1 2;
+        border: solid darkorange;
+        margin-bottom: 1;
+        height: auto;
+        max-height: 14;
+    }
+
+    #actions_bar {
+        height: auto;
+        margin: 0 1 1 1;
+        align: left middle;
+    }
+
+    #fix_note {
+        padding: 1 0 0 2;
+        color: $text-muted;
     }
 
     #results_scroll {
@@ -395,92 +564,291 @@ class ComplianceApp(App[None]):
         border: solid seagreen;
         margin-bottom: 1;
     }
+
+    .hidden {
+        display: none;
+    }
     """
 
     TITLE = "Media Compliance Checker"
-    SUB_TITLE = "pattern.json + ExifTool metadata audit (read-only)"
+    SUB_TITLE = "pattern.json + ExifTool metadata audit"
     BINDINGS: ClassVar[list[tuple[str, str, str]]] = [
         ("q", "quit", "Quit"),
         ("e", "expand_all", "Expand All"),
         ("c", "collapse_all", "Collapse All"),
     ]
 
-    def __init__(self, report: AuditReport) -> None:
+    def __init__(
+        self,
+        report: AuditReport | None = None,
+        *,
+        directories: Sequence[Path] | None = None,
+        executable: str | None = None,
+        patterns: Sequence[FilenamePattern] | None = None,
+        pattern_source: str = "built-in defaults",
+    ) -> None:
         super().__init__()
+        if report is None and (directories is None or executable is None):
+            raise ValueError("Provide either report or directories + executable.")
         self.report = report
+        self._scan_dirs = list(directories) if directories is not None else []
+        self._executable = executable or (report.executable if report else "")
+        self._patterns = list(patterns) if patterns is not None else BUILTIN_PATTERNS
+        self._pattern_source = pattern_source
+        self._progress_lines: list[str] = []
+        self._updating = False
 
-    def _build_summary_markup(self) -> str:
-        r = self.report
+    def _build_summary_markup(self, report: AuditReport) -> str:
         lines = [
             "[b]Compliance Summary[/b]",
             (
-                f"Total files: [b]{r.total_files}[/b]  |  "
-                f"[green]Compliant: {r.compliant_count}[/green]  |  "
-                f"[red]Non-compliant: {r.non_compliant_count}[/red]"
+                f"Total files: [b]{report.total_files}[/b]  |  "
+                f"[green]Compliant: {report.compliant_count}[/green]  |  "
+                f"[red]Non-compliant: {report.non_compliant_count}[/red]"
             ),
         ]
-        if r.non_compliant_count > 0:
+        if report.non_compliant_count > 0:
             lines.append("")
             lines.append("[b]Non-compliant breakdown:[/b]")
             for reason, label in NON_COMPLIANT_REASONS:
-                count = len(r.by_reason(reason))
+                count = len(report.by_reason(reason))
                 if count > 0:
                     lines.append(f"  - {escape(label)}: [red]{count}[/red]")
         lines.append("")
         lines.append(
-            f"[dim]Patterns: {escape(r.pattern_source)} | "
-            f"ExifTool: {escape(r.executable)}[/dim]"
+            f"[dim]Patterns: {escape(report.pattern_source)} | "
+            f"ExifTool: {escape(report.executable)}[/dim]"
         )
         return "\n".join(lines)
 
     def compose(self) -> ComposeResult:
-        show_parent = len(self.report.directories) > 1
         yield Header()
-        yield Static(self._build_summary_markup(), id="summary_box")
+        if self.report is not None:
+            yield Static(self._build_summary_markup(self.report), id="summary_box")
+            yield Static("", id="progress_box", classes="hidden")
+        else:
+            yield Static(
+                "[b]Compliance Summary[/b]\nScanning directories...",
+                id="summary_box",
+            )
+            yield Static(
+                format_progress_lines("Starting compliance scan...", ()),
+                id="progress_box",
+            )
 
-        with VerticalScroll(id="results_scroll"):
-            if self.report.total_files == 0:
-                yield Static(
+        with Horizontal(id="actions_bar", classes="hidden"):
+            yield Button(
+                "Update timestamps with ExifTool",
+                id="fix_timestamps_btn",
+                variant="primary",
+            )
+            yield Static("", id="fix_note", markup=False)
+
+        yield VerticalScroll(id="results_scroll")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        if self.report is not None:
+            self._populate_report(self.report)
+        else:
+            self.run_worker(self._run_scan_worker, thread=True, exclusive=True)
+
+    def _push_progress(self, header: str, line: str | None = None) -> None:
+        if line:
+            self._progress_lines.append(line)
+            if len(self._progress_lines) > MAX_PROGRESS_LINES:
+                self._progress_lines = self._progress_lines[-MAX_PROGRESS_LINES:]
+        box = self.query_one("#progress_box", Static)
+        box.remove_class("hidden")
+        box.update(format_progress_lines(header, self._progress_lines))
+
+    def _run_scan_worker(self) -> None:
+        def _on_scan_progress(header: str, detail: str) -> None:
+            self.call_from_thread(self._push_progress, header, detail)
+
+        try:
+            report = audit_directories(
+                directories=self._scan_dirs,
+                executable=self._executable,
+                patterns=self._patterns,
+                pattern_source=self._pattern_source,
+                on_progress=_on_scan_progress,
+            )
+        except OSError as exc:
+            self.call_from_thread(self._on_scan_error, str(exc))
+            return
+        self.call_from_thread(self._on_scan_complete, report)
+
+    def _on_scan_error(self, message: str) -> None:
+        self.query_one("#progress_box", Static).add_class("hidden")
+        self.query_one("#summary_box", Static).update(
+            f"[b]Compliance Scan Failed[/b]\n[red]{escape(message)}[/red]"
+        )
+
+    def _on_scan_complete(self, report: AuditReport) -> None:
+        self.report = report
+        self.query_one("#progress_box", Static).add_class("hidden")
+        self.query_one("#summary_box", Static).update(
+            self._build_summary_markup(report)
+        )
+        self._populate_report(report)
+
+    def _populate_report(self, report: AuditReport) -> None:
+        actions_bar = self.query_one("#actions_bar", Horizontal)
+        fixable = report.fixable_items
+        if fixable:
+            only_timestamps = len(fixable) == report.non_compliant_count
+            btn = self.query_one("#fix_timestamps_btn", Button)
+            btn.disabled = False
+            if only_timestamps:
+                btn.label = f"Update {len(fixable)} timestamp issue(s) with ExifTool"
+                note = (
+                    "Updates embedded timestamps from filenames (no rescan afterwards)."
+                )
+            else:
+                btn.label = (
+                    f"Update {len(fixable)} timestamp-only issue(s) with ExifTool"
+                )
+                skipped = report.non_compliant_count - len(fixable)
+                note = f"Skips {skipped} non-timestamp issue(s); no rescan afterwards."
+            self.query_one("#fix_note", Static).update(note)
+            actions_bar.remove_class("hidden")
+        else:
+            actions_bar.add_class("hidden")
+
+        scroll = self.query_one("#results_scroll", VerticalScroll)
+        scroll.remove_children()
+        show_parent = len(report.directories) > 1
+        if report.total_files == 0:
+            scroll.mount(
+                Static(
                     "[yellow]No files found in the specified directories.[/yellow]",
                     id="empty_state",
                 )
-            else:
-                if self.report.non_compliant_count == 0:
-                    yield Static(
-                        "[green]All scanned files are compliant.[/green]",
-                        id="all_compliant_banner",
-                    )
-                for reason, label in NON_COMPLIANT_REASONS:
-                    grouped = self.report.by_reason(reason)
-                    if not grouped:
-                        continue
-                    body = "\n\n".join(
-                        format_audit_entry(item, show_parent=show_parent)
-                        for item in grouped
-                    )
-                    with Collapsible(
-                        title=f"{label} ({len(grouped)})",
-                        collapsed=True,
-                        id=f"section_{reason}",
-                        classes="non_compliant_section",
-                    ):
-                        yield Static(body, markup=True, classes="section_body")
+            )
+            return
 
-                compliant = self.report.by_reason("compliant")
-                if compliant:
-                    body = "\n\n".join(
-                        format_audit_entry(item, show_parent=show_parent)
-                        for item in compliant
-                    )
-                    with Collapsible(
-                        title=f"Compliant ({len(compliant)})",
-                        collapsed=True,
-                        id="section_compliant",
-                        classes="compliant_section",
-                    ):
-                        yield Static(body, markup=True, classes="section_body")
+        if report.non_compliant_count == 0:
+            scroll.mount(
+                Static(
+                    "[green]All scanned files are compliant.[/green]",
+                    id="all_compliant_banner",
+                )
+            )
 
-        yield Footer()
+        for reason, label in NON_COMPLIANT_REASONS:
+            grouped = report.by_reason(reason)
+            if not grouped:
+                continue
+            body = "\n\n".join(
+                format_audit_entry(item, show_parent=show_parent) for item in grouped
+            )
+            scroll.mount(
+                Collapsible(
+                    Static(body, markup=True, classes="section_body"),
+                    title=f"{label} ({len(grouped)})",
+                    collapsed=True,
+                    id=f"section_{reason}",
+                    classes="non_compliant_section",
+                )
+            )
+
+        compliant = report.by_reason("compliant")
+        if compliant:
+            body = "\n\n".join(
+                format_audit_entry(item, show_parent=show_parent) for item in compliant
+            )
+            scroll.mount(
+                Collapsible(
+                    Static(body, markup=True, classes="section_body"),
+                    title=f"Compliant ({len(compliant)})",
+                    collapsed=True,
+                    id="section_compliant",
+                    classes="compliant_section",
+                )
+            )
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "fix_timestamps_btn" and not self._updating:
+            if self.report is None or not self.report.fixable_items:
+                return
+            self._updating = True
+            btn = self.query_one("#fix_timestamps_btn", Button)
+            btn.disabled = True
+            btn.label = "Updating with ExifTool..."
+            self._progress_lines = []
+            tasks = build_fix_tasks(self.report.fixable_items)
+            self._push_progress(
+                f"Updating timestamps with ExifTool: 0/{len(tasks)} (0.0%)",
+                f"Starting batch ExifTool update for {len(tasks)} file(s)...",
+            )
+            self.run_worker(
+                lambda: self._run_fix_worker(self.report.executable, tasks),
+                thread=True,
+                exclusive=True,
+            )
+
+    def _run_fix_worker(
+        self,
+        executable: str,
+        tasks: list[tuple[Path, datetime, tuple[str, ...], int | None]],
+    ) -> None:
+        def _on_fix_progress(
+            done: int, total: int, updated: int, failed: int, detail: str
+        ) -> None:
+            pct = (done / total * 100.0) if total else 100.0
+            header = (
+                f"Updating timestamps with ExifTool: {done}/{total} ({pct:.1f}%) "
+                f"— Updated: {updated}, Failed: {failed}"
+            )
+            self.call_from_thread(
+                self._push_progress, header, f"{done}/{total} — {detail}"
+            )
+
+        try:
+            outcomes = write_timestamps_batch(
+                executable, tasks, on_progress=_on_fix_progress
+            )
+        except OSError as exc:
+            self.call_from_thread(self._on_fix_error, str(exc))
+            return
+        self.call_from_thread(self._on_fix_complete, outcomes)
+
+    def _on_fix_error(self, message: str) -> None:
+        self._updating = False
+        btn = self.query_one("#fix_timestamps_btn", Button)
+        btn.label = "ExifTool update failed"
+        self._push_progress("ExifTool update failed", message)
+
+    def _on_fix_complete(self, outcomes: list[tuple[Path, bool, str | None]]) -> None:
+        self._updating = False
+        total = len(outcomes)
+        failures = [(path, err) for path, ok, err in outcomes if not ok]
+        updated = total - len(failures)
+        btn = self.query_one("#fix_timestamps_btn", Button)
+        btn.label = f"Updated {updated}/{total} (failed: {len(failures)})"
+        header = (
+            f"ExifTool update finished: {updated}/{total} updated, "
+            f"{len(failures)} failed (no rescan performed)"
+        )
+        self._push_progress(header)
+
+        if failures:
+            scroll = self.query_one("#results_scroll", VerticalScroll)
+            body = "\n\n".join(
+                f"[red]{escape(path.name)}[/red]\n  {escape(err or 'Update failed')}"
+                for path, err in failures
+            )
+            scroll.mount(
+                Collapsible(
+                    Static(body, markup=True, classes="section_body"),
+                    title=f"ExifTool update failures ({len(failures)})",
+                    collapsed=False,
+                    id="section_update_failures",
+                    classes="non_compliant_section",
+                ),
+                before=0,
+            )
 
     def action_expand_all(self) -> None:
         for collapsible in self.query(Collapsible):
@@ -495,7 +863,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Audit filename pattern.json compliance and embedded ExifTool "
-            "timestamps in a read-only TUI (non-recursive)."
+            "timestamps in a TUI with optional batch timestamp updates (non-recursive)."
         )
     )
     parser.add_argument(
@@ -530,6 +898,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("%s", exc)
         return 1
 
+    for directory in directories:
+        if not directory.resolve().is_dir():
+            logger.error("Directory not found: %s", directory.resolve())
+            return 1
+
     external, source_path = load_patterns_with_source()
     if external and source_path is not None:
         patterns = external
@@ -538,18 +911,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         patterns = BUILTIN_PATTERNS
         pattern_source = "built-in defaults"
 
-    try:
-        report = audit_directories(
-            directories=directories,
-            executable=executable,
-            patterns=patterns,
-            pattern_source=pattern_source,
-        )
-    except OSError as exc:
-        logger.error("%s", exc)
-        return 1
-
-    ComplianceApp(report).run()
+    ComplianceApp(
+        directories=directories,
+        executable=executable,
+        patterns=patterns,
+        pattern_source=pattern_source,
+    ).run()
     return 0
 
 
