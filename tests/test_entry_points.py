@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI_FOLDERS = (
     "file_organizer",
     "immich_tools",
+    "jellyfin_tools",
     "jira_worklog_export",
     "list_files",
     "media_metadata",

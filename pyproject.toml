@@ -10,6 +10,7 @@ package = false
 members = [
   "file_organizer",
   "immich_tools",
+  "jellyfin_tools",
   "jira_worklog_export",
   "list_files",
   "media_metadata",
@@ -22,6 +23,7 @@ dev = [
   "ruff>=0.17,<0.18",
   "file-organizer",
   "immich-tools",
+  "jellyfin-tools",
   "jira-worklog-export",
   "list-files",
   "media-metadata",
@@ -31,6 +33,7 @@ dev = [
 [tool.uv.sources]
 file-organizer = { workspace = true }
 immich-tools = { workspace = true }
+jellyfin-tools = { workspace = true }
 jira-worklog-export = { workspace = true }
 list-files = { workspace = true }
 media-metadata = { workspace = true }

@@ -14,6 +14,7 @@ Use Python 3.11 or newer and uv. Each tool subdirectory has its own `pyproject.t
 | [Instagram auto-downloaders](chrome_extension_media_downloader/README.md) | `uv run chrome_extension_media_downloader/ig_auto.py` |
 | [X photo downloader](chrome_extension_media_downloader/README.md#download-x-photos-with-twitter_autopy) | `uv run chrome_extension_media_downloader/twitter_auto.py` |
 | [Immich album folders](immich_tools/README.md) | `uv run --package immich-tools python immich_tools/create_subdirs_for_albums.py --help` |
+| [Jellyfin tools](jellyfin_tools/README.md) | `uv run --package jellyfin-tools python jellyfin_tools/move_subtitles.py --help` |
 | [Jira worklog export](jira_worklog_export/README.md) | `uv run --package jira-worklog-export python jira_worklog_export/export.py --help` |
 | [File listings](list_files/README.md) | `uv run --package list-files python list_files/list_files_by_date.py --help` |
 | [Media metadata](media_metadata/README.md) | `uv run --package media-metadata python media_metadata/v2/update_by_folder.py --help` |

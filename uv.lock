@@ -17,6 +17,7 @@ resolution-markers = [
 members = [
     "file-organizer",
     "immich-tools",
+    "jellyfin-tools",
     "jira-worklog-export",
     "list-files",
     "media-metadata",
@@ -549,6 +550,11 @@ sdist = { url = "https://files.pythonhosted.org/packages/9c/cb/8ac0172223afbccb6
 wheels = [
     { url = "https://files.pythonhosted.org/packages/04/96/92447566d16df59b2a776c0fb82dbc4d9e07cd95062562af01e408583fc4/itsdangerous-2.2.0-py3-none-any.whl", hash = "sha256:c6242fc49e35958c8b15141343aa660db5fc54d4f13a1db01a3f5891b98700ef", size = 16234, upload-time = "2024-04-16T21:28:14.499Z" },
 ]
+
+[[package]]
+name = "jellyfin-tools"
+version = "0.1.0"
+source = { virtual = "jellyfin_tools" }
 
 [[package]]
 name = "jinja2"
@@ -1537,6 +1543,7 @@ source = { virtual = "." }
 dev = [
     { name = "file-organizer" },
     { name = "immich-tools" },
+    { name = "jellyfin-tools" },
     { name = "jira-worklog-export" },
     { name = "list-files" },
     { name = "media-metadata" },
@@ -1551,6 +1558,7 @@ dev = [
 dev = [
     { name = "file-organizer", virtual = "file_organizer" },
     { name = "immich-tools", virtual = "immich_tools" },
+    { name = "jellyfin-tools", virtual = "jellyfin_tools" },
     { name = "jira-worklog-export", virtual = "jira_worklog_export" },
     { name = "list-files", virtual = "list_files" },
     { name = "media-metadata", virtual = "media_metadata" },
