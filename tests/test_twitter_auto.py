@@ -1764,3 +1764,122 @@ def test_x_launcher_search_url_with_emojis_updates_f_media_and_enables_controls(
             )
 
     asyncio.run(scenario())
+
+
+def test_twitter_auto_loads_and_persists_pacing_to_env_on_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in (
+        "X_URL",
+        "X_BATCH_SIZE",
+        "X_ITEM_DELAY_MIN",
+        "X_ITEM_DELAY_MAX",
+        "X_DELAY_MIN",
+        "X_DELAY_MAX",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# X config\n"
+        "X_URL=https://x.com/NASA\n"
+        "X_BATCH_SIZE=3\n"
+        "X_ITEM_DELAY_MIN=2\n"
+        "X_ITEM_DELAY_MAX=8\n"
+        "X_DELAY_MIN=4\n"
+        "X_DELAY_MAX=9\n"
+        "IG_DELAY_MIN=7\n",
+        encoding="utf-8",
+    )
+
+    class FakeProc:
+        pid = 88888
+        returncode: int | None = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    spawned: list[tuple[str, ...]] = []
+
+    async def fake_spawn(*cmd: str, **_kwargs: object) -> FakeProc:
+        spawned.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(twitter_auto.asyncio, "create_subprocess_exec", fake_spawn)
+
+    write_calls: list[dict[str, str]] = []
+    real_update = twitter_posts_auto.profile_scan.update_dotenv_values
+
+    def spy_update(path: Path, updates: dict[str, str]) -> bool:
+        write_calls.append(dict(updates))
+        return real_update(path, updates)
+
+    monkeypatch.setattr(
+        twitter_posts_auto.profile_scan, "update_dotenv_values", spy_update
+    )
+
+    async def scenario() -> None:
+        app = twitter_auto.TwitterAutoApp(tmp_path, env_file=env_file)
+        async with app.run_test(size=(100, 44)) as pilot:
+            await pilot.pause()
+            # Pre-populated from .env
+            assert app.query_one("#batch-size", Input).value == "3"
+            assert app.query_one("#item-delay-min", Input).value == "2"
+            assert app.query_one("#item-delay-max", Input).value == "8"
+            assert app.query_one("#delay-min", Input).value == "4"
+            assert app.query_one("#delay-max", Input).value == "9"
+
+            # Starting without editing pacing does not rewrite .env.
+            await app._start_run()
+            assert write_calls == []
+            assert len(spawned) == 1
+
+            # Simulate finished run, change pacing, and start again to persist to .env.
+            app.proc = None
+            app.action_new_run()
+            app.query_one("#batch-size", Input).value = "6"
+            app.query_one("#item-delay-min", Input).value = "1"
+            app.query_one("#item-delay-max", Input).value = "4"
+            app.query_one("#delay-min", Input).value = "2"
+            app.query_one("#delay-max", Input).value = "5"
+            await pilot.pause()
+            await app._start_run()
+            assert len(write_calls) == 1
+            assert len(spawned) == 2
+
+    asyncio.run(scenario())
+
+    saved = twitter_auto.ig_auto.load_dotenv_dict(env_file)
+    assert saved["X_BATCH_SIZE"] == "6"
+    assert saved["X_ITEM_DELAY_MIN"] == "1"
+    assert saved["X_ITEM_DELAY_MAX"] == "4"
+    assert saved["X_DELAY_MIN"] == "2"
+    assert saved["X_DELAY_MAX"] == "5"
+    assert saved["IG_DELAY_MIN"] == "7"
+    assert "# X config" in env_file.read_text(encoding="utf-8")
+
+    # Standalone worker DownloadPacing.from_env reads .env and lets CLI flags override.
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    twitter_posts_auto.add_pacing_arguments(parser)
+    from_env_only = twitter_posts_auto.DownloadPacing.from_env(
+        saved, parser.parse_args([])
+    )
+    assert from_env_only == twitter_posts_auto.DownloadPacing(
+        batch_size=6,
+        item_delay_min=1,
+        item_delay_max=4,
+        delay_min=2,
+        delay_max=5,
+    )
+    overridden = twitter_posts_auto.DownloadPacing.from_env(
+        saved, parser.parse_args(["--batch-size", "10", "--delay-max", "8"])
+    )
+    assert overridden == twitter_posts_auto.DownloadPacing(
+        batch_size=10,
+        item_delay_min=1,
+        item_delay_max=4,
+        delay_min=2,
+        delay_max=8,
+    )

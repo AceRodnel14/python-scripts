@@ -17,7 +17,7 @@ import re
 import shutil
 import signal
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -331,7 +331,51 @@ class DownloadPacing:
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> DownloadPacing:
-        return cls(**{name: getattr(args, name) for name in PACING_ARGUMENTS})
+        return cls(
+            **{
+                name: (
+                    getattr(DEFAULT_PACING, name)
+                    if getattr(args, name) is None
+                    else getattr(args, name)
+                )
+                for name in PACING_ARGUMENTS
+            }
+        )
+
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str],
+        args: argparse.Namespace | None = None,
+    ) -> DownloadPacing:
+        overrides = (
+            {name: getattr(args, name) for name in PACING_ARGUMENTS}
+            if args is not None
+            else None
+        )
+        resolved = profile_scan.resolve_pacing_values(
+            "X",
+            env,
+            defaults={name: getattr(DEFAULT_PACING, name) for name in PACING_ARGUMENTS},
+            overrides=overrides,
+        )
+        return cls(
+            batch_size=int(resolved["batch_size"]),  # type: ignore[arg-type]
+            item_delay_min=int(resolved["item_delay_min"]),  # type: ignore[arg-type]
+            item_delay_max=int(resolved["item_delay_max"]),  # type: ignore[arg-type]
+            delay_min=int(resolved["delay_min"]),  # type: ignore[arg-type]
+            delay_max=int(resolved["delay_max"]),  # type: ignore[arg-type]
+        )
+
+    def to_env_updates(self) -> dict[str, str]:
+        return profile_scan.pacing_env_updates(
+            "X",
+            batch_size=self.batch_size,
+            item_delay_min=self.item_delay_min,
+            item_delay_max=self.item_delay_max,
+            delay_min=self.delay_min,
+            delay_max=self.delay_max,
+        )
 
 
 DEFAULT_PACING = DownloadPacing()
@@ -340,11 +384,12 @@ DEFAULT_PACING = DownloadPacing()
 def add_pacing_arguments(parser: argparse.ArgumentParser) -> None:
     for name, description in PACING_ARGUMENTS.items():
         default = getattr(DEFAULT_PACING, name)
+        env_key = f"X_{name.upper()}"
         parser.add_argument(
             f"--{name.replace('_', '-')}",
             type=int,
-            default=default,
-            help=f"{description} (default {default})",
+            default=None,
+            help=f"{description} (overrides {env_key} in .env; default {default})",
         )
 
 
@@ -2432,7 +2477,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("provide --url or set X_URL in .env")
     try:
         args.url = normalize_target(args.url)
-        args.pacing = DownloadPacing.from_args(args)
+        args.pacing = DownloadPacing.from_env(os.environ, args)
     except ValueError as err:
         parser.error(str(err))
     if args.limit is not None and args.limit < 1:

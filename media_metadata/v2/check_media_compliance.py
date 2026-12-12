@@ -21,6 +21,7 @@ if __package__:
         read_all_timestamps,
         write_timestamps_batch,
     )
+    from ._files import archive_file, backup_file
     from ._patterns import (
         FilenameMatch,
         FilenamePattern,
@@ -36,6 +37,7 @@ else:
         read_all_timestamps,
         write_timestamps_batch,
     )
+    from _files import archive_file, backup_file
     from _patterns import (
         FilenameMatch,
         FilenamePattern,
@@ -421,6 +423,14 @@ def audit_directories(
     )
 
 
+@dataclass(frozen=True)
+class FixOutcome:
+    path: Path
+    ok: bool
+    error: str | None = None
+    error_backup: Path | None = None
+
+
 def build_fix_tasks(
     items: Sequence[FileAudit],
 ) -> list[tuple[Path, datetime, tuple[str, ...], int | None]]:
@@ -440,6 +450,201 @@ def build_fix_tasks(
             )
         )
     return tasks
+
+
+def _describe_non_compliant_audit(audit: FileAudit) -> str:
+    if audit.reason == "exiftool_error":
+        return f"post-update ExifTool read error: {audit.error or 'unknown error'}"
+    if audit.reason == "missing_timestamp":
+        return "still missing embedded timestamp after ExifTool update"
+    mismatched = [
+        f"{check.tag}={check.raw_value}"
+        for check in audit.tag_checks
+        if not check.matches
+    ]
+    detail = ", ".join(mismatched[:4])
+    if len(mismatched) > 4:
+        detail += f", +{len(mismatched) - 4} more"
+    return (
+        f"still non-compliant ({audit.reason}: {detail})"
+        if detail
+        else f"still non-compliant ({audit.reason})"
+    )
+
+
+def fix_and_verify_items(
+    executable: str,
+    items: Sequence[FileAudit],
+    batch_size: int = 25,
+    on_progress: Callable[[int, int, int, int, str], None] | None = None,
+) -> list[FixOutcome]:
+    """Safely update timestamp-fixable files with backup + post-write verification.
+
+    For each file:
+    1. Copy source into `<source_dir>/processed/` (creating the folder if needed).
+    2. Update source with ExifTool.
+    3. Re-read source with ExifTool and verify compliance.
+    4. If compliant, delete ONLY the backup copy in `processed/` (keep the folder).
+    5. If still non-compliant or errored, move the backup copy into
+       `<source_dir>/processed/error/` and delete the uncompliant source.
+    """
+    fixable = [
+        item
+        for item in items
+        if item.is_timestamp_fixable and item.filename_match.timestamp is not None
+    ]
+    total = len(fixable)
+    step = max(1, batch_size)
+    outcomes: list[FixOutcome] = []
+    verified_count = 0
+    failed_count = 0
+    processed_count = 0
+
+    for start in range(0, total, step):
+        batch = fixable[start : start + step]
+        backed_up: list[tuple[FileAudit, Path]] = []
+
+        for item in batch:
+            processed_dir = item.path.parent / "processed"
+            try:
+                backup_path = backup_file(item.path, processed_dir)
+            except OSError as exc:
+                failed_count += 1
+                processed_count += 1
+                outcomes.append(
+                    FixOutcome(
+                        path=item.path,
+                        ok=False,
+                        error=f"Backup copy to {processed_dir} failed (source untouched): {exc}",
+                    )
+                )
+                continue
+            backed_up.append((item, backup_path))
+
+        if not backed_up:
+            if on_progress is not None:
+                on_progress(
+                    processed_count,
+                    total,
+                    verified_count,
+                    failed_count,
+                    f"Backup failed for batch ending at {batch[-1].path.name}",
+                )
+            continue
+
+        batch_items = [item for item, _ in backed_up]
+        tasks = build_fix_tasks(batch_items)
+        write_results = write_timestamps_batch(executable, tasks, batch_size=len(tasks))
+        write_map = {path.resolve(): (ok, err) for path, ok, err in write_results}
+
+        verify_paths = [
+            item.path
+            for item, _ in backed_up
+            if write_map.get(item.path.resolve(), (False, None))[0]
+        ]
+        verify_map = (
+            read_all_timestamps(executable, verify_paths, batch_size=len(verify_paths))
+            if verify_paths
+            else {}
+        )
+
+        last_detail = backed_up[-1][0].path.name
+        for item, backup_path in backed_up:
+            resolved = item.path.resolve()
+            write_ok, write_err = write_map.get(
+                resolved, (False, "ExifTool returned no update status")
+            )
+
+            is_now_compliant = False
+            failure_reason: str | None = None
+            if not write_ok:
+                failure_reason = write_err or "ExifTool update failed"
+            else:
+                raw_tags, exif_error = verify_map.get(
+                    resolved, ({}, "ExifTool returned no metadata during verification")
+                )
+                post_audit = evaluate_file_metadata(
+                    item.path, item.filename_match, raw_tags, exif_error
+                )
+                if post_audit.is_compliant:
+                    is_now_compliant = True
+                else:
+                    failure_reason = _describe_non_compliant_audit(post_audit)
+
+            if is_now_compliant:
+                try:
+                    backup_path.unlink()
+                except OSError as exc:
+                    failed_count += 1
+                    outcomes.append(
+                        FixOutcome(
+                            path=item.path,
+                            ok=False,
+                            error=f"Updated and compliant, but failed to delete backup {backup_path}: {exc}",
+                            error_backup=backup_path,
+                        )
+                    )
+                else:
+                    verified_count += 1
+                    outcomes.append(FixOutcome(path=item.path, ok=True))
+            else:
+                error_dir = item.path.parent / "processed" / "error"
+                try:
+                    moved_backup = archive_file(backup_path, error_dir)
+                except OSError as exc:
+                    failed_count += 1
+                    outcomes.append(
+                        FixOutcome(
+                            path=item.path,
+                            ok=False,
+                            error=(
+                                f"{failure_reason}; failed to move backup to {error_dir} "
+                                f"(source kept): {exc}"
+                            ),
+                            error_backup=backup_path,
+                        )
+                    )
+                else:
+                    try:
+                        item.path.unlink()
+                    except OSError as exc:
+                        failed_count += 1
+                        outcomes.append(
+                            FixOutcome(
+                                path=item.path,
+                                ok=False,
+                                error=(
+                                    f"{failure_reason}; backup moved to {moved_backup}, "
+                                    f"but failed to delete source: {exc}"
+                                ),
+                                error_backup=moved_backup,
+                            )
+                        )
+                    else:
+                        failed_count += 1
+                        last_detail = (
+                            f"{item.path.name} → processed/error ({failure_reason})"
+                        )
+                        outcomes.append(
+                            FixOutcome(
+                                path=item.path,
+                                ok=False,
+                                error=failure_reason,
+                                error_backup=moved_backup,
+                            )
+                        )
+            processed_count += 1
+
+        if on_progress is not None:
+            on_progress(
+                processed_count,
+                total,
+                verified_count,
+                failed_count,
+                last_detail,
+            )
+
+    return outcomes
 
 
 def format_audit_entry(item: FileAudit, show_parent: bool) -> str:
@@ -703,14 +908,18 @@ class ComplianceApp(App[None]):
             if only_timestamps:
                 btn.label = f"Update {len(fixable)} timestamp issue(s) with ExifTool"
                 note = (
-                    "Updates embedded timestamps from filenames (no rescan afterwards)."
+                    "Copies to processed/, updates & verifies with ExifTool; "
+                    "removes verified copies or moves failures to processed/error/."
                 )
             else:
                 btn.label = (
                     f"Update {len(fixable)} timestamp-only issue(s) with ExifTool"
                 )
                 skipped = report.non_compliant_count - len(fixable)
-                note = f"Skips {skipped} non-timestamp issue(s); no rescan afterwards."
+                note = (
+                    f"Skips {skipped} non-timestamp issue(s); backs up to processed/ "
+                    "and moves failures to processed/error/."
+                )
             self.query_one("#fix_note", Static).update(note)
             actions_bar.remove_class("hidden")
         else:
@@ -775,15 +984,16 @@ class ComplianceApp(App[None]):
             self._updating = True
             btn = self.query_one("#fix_timestamps_btn", Button)
             btn.disabled = True
-            btn.label = "Updating with ExifTool..."
+            btn.label = "Updating & verifying..."
             self._progress_lines = []
-            tasks = build_fix_tasks(self.report.fixable_items)
+            fixable = list(self.report.fixable_items)
             self._push_progress(
-                f"Updating timestamps with ExifTool: 0/{len(tasks)} (0.0%)",
-                f"Starting batch ExifTool update for {len(tasks)} file(s)...",
+                f"Updating & verifying with ExifTool: 0/{len(fixable)} (0.0%)",
+                f"Backing up to processed/ and updating {len(fixable)} file(s)...",
             )
+            executable = self.report.executable
             self.run_worker(
-                lambda: self._run_fix_worker(self.report.executable, tasks),
+                lambda: self._run_fix_worker(executable, fixable),
                 thread=True,
                 exclusive=True,
             )
@@ -791,23 +1001,23 @@ class ComplianceApp(App[None]):
     def _run_fix_worker(
         self,
         executable: str,
-        tasks: list[tuple[Path, datetime, tuple[str, ...], int | None]],
+        items: list[FileAudit],
     ) -> None:
         def _on_fix_progress(
-            done: int, total: int, updated: int, failed: int, detail: str
+            done: int, total: int, verified: int, failed: int, detail: str
         ) -> None:
             pct = (done / total * 100.0) if total else 100.0
             header = (
-                f"Updating timestamps with ExifTool: {done}/{total} ({pct:.1f}%) "
-                f"— Updated: {updated}, Failed: {failed}"
+                f"Updating & verifying with ExifTool: {done}/{total} ({pct:.1f}%) "
+                f"— Compliant: {verified}, Error: {failed}"
             )
             self.call_from_thread(
                 self._push_progress, header, f"{done}/{total} — {detail}"
             )
 
         try:
-            outcomes = write_timestamps_batch(
-                executable, tasks, on_progress=_on_fix_progress
+            outcomes = fix_and_verify_items(
+                executable, items, on_progress=_on_fix_progress
             )
         except OSError as exc:
             self.call_from_thread(self._on_fix_error, str(exc))
@@ -820,29 +1030,36 @@ class ComplianceApp(App[None]):
         btn.label = "ExifTool update failed"
         self._push_progress("ExifTool update failed", message)
 
-    def _on_fix_complete(self, outcomes: list[tuple[Path, bool, str | None]]) -> None:
+    def _on_fix_complete(self, outcomes: list[FixOutcome]) -> None:
         self._updating = False
         total = len(outcomes)
-        failures = [(path, err) for path, ok, err in outcomes if not ok]
-        updated = total - len(failures)
+        failures = [outcome for outcome in outcomes if not outcome.ok]
+        verified = total - len(failures)
         btn = self.query_one("#fix_timestamps_btn", Button)
-        btn.label = f"Updated {updated}/{total} (failed: {len(failures)})"
+        btn.label = f"Verified {verified}/{total} (error: {len(failures)})"
         header = (
-            f"ExifTool update finished: {updated}/{total} updated, "
-            f"{len(failures)} failed (no rescan performed)"
+            f"ExifTool update finished: {verified}/{total} compliant "
+            f"(backups deleted), {len(failures)} moved to processed/error"
         )
         self._push_progress(header)
 
         if failures:
             scroll = self.query_one("#results_scroll", VerticalScroll)
-            body = "\n\n".join(
-                f"[red]{escape(path.name)}[/red]\n  {escape(err or 'Update failed')}"
-                for path, err in failures
-            )
+            entries: list[str] = []
+            for outcome in failures:
+                lines = [
+                    f"[red]{escape(outcome.path.name)}[/red]",
+                    f"  {escape(outcome.error or 'Update failed')}",
+                ]
+                if outcome.error_backup is not None:
+                    lines.append(
+                        f"  backup preserved at: {escape(str(outcome.error_backup))}"
+                    )
+                entries.append("\n".join(lines))
             scroll.mount(
                 Collapsible(
-                    Static(body, markup=True, classes="section_body"),
-                    title=f"ExifTool update failures ({len(failures)})",
+                    Static("\n\n".join(entries), markup=True, classes="section_body"),
+                    title=f"ExifTool update errors ({len(failures)})",
                     collapsed=False,
                     id="section_update_failures",
                     classes="non_compliant_section",

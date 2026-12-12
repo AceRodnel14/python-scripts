@@ -84,6 +84,7 @@ class TwitterAutoApp(App[int]):
         output_dir: Path = twitter_posts_auto.SCRIPT_DIR,
         *,
         pause_file: Path | None = None,
+        env_file: Path | None = None,
         initial_url: str = "",
         reload_extension: bool = False,
         max_posts: int | None = None,
@@ -92,11 +93,12 @@ class TwitterAutoApp(App[int]):
         media_type: str = "both",
         scan_mode: str = "as-you-go",
         follow_thread: bool = False,
-        pacing: twitter_posts_auto.DownloadPacing = twitter_posts_auto.DEFAULT_PACING,
+        pacing: twitter_posts_auto.DownloadPacing | None = None,
     ) -> None:
         super().__init__()
         self.reload_extension = reload_extension
-        self.settings = ig_auto.load_dotenv_dict(ig_auto.DEFAULT_ENV_FILE) | os.environ
+        self.env_file = env_file if env_file is not None else ig_auto.DEFAULT_ENV_FILE
+        self.settings = ig_auto.load_dotenv_dict(self.env_file) | os.environ
         self.initial_url = initial_url or self.settings.get("X_URL", "")
         self.initial_max_posts = str(max_posts) if max_posts is not None else ""
         self.initial_limit = str(limit) if limit is not None else ""
@@ -104,7 +106,12 @@ class TwitterAutoApp(App[int]):
         self.initial_media_type = media_type
         self.initial_scan_mode = scan_mode
         self.initial_follow_thread = follow_thread
-        self.initial_pacing = pacing
+        self.initial_pacing = (
+            pacing
+            if pacing is not None
+            else twitter_posts_auto.DownloadPacing.from_env(self.settings)
+        )
+        self._saved_pacing = self.initial_pacing
         self.log_file = output_dir / "twitter_posts_auto.log"
         self.summary_file = output_dir / "twitter_posts_auto_summary.txt"
         self.pause_file = pause_file if pause_file is not None else output_dir / "pause"
@@ -280,6 +287,20 @@ class TwitterAutoApp(App[int]):
         self._validate_setup()
         self.set_interval(0.25, self._poll_run)
 
+    def _read_pacing(self) -> twitter_posts_auto.DownloadPacing:
+        pacing_values = {}
+        for name in twitter_posts_auto.PACING_ARGUMENTS:
+            option = name.replace("_", "-")
+            value = self.query_one(f"#{option}", Input).value.strip()
+            default = getattr(twitter_posts_auto.DEFAULT_PACING, name)
+            try:
+                pacing_values[name] = int(value) if value else default
+            except ValueError as err:
+                raise ValueError(
+                    "Enter whole numbers for the download pacing settings."
+                ) from err
+        return twitter_posts_auto.DownloadPacing(**pacing_values)
+
     def _read_setup(self) -> tuple[str, list[str]]:
         raw_url = self.query_one("#url-input", Input).value.strip()
         if not raw_url:
@@ -327,20 +348,13 @@ class TwitterAutoApp(App[int]):
                 flags.append("--include-reposts")
             if self.query_one("#fresh-cb", Checkbox).value:
                 flags.append("--fresh")
-        pacing_values = {}
+        pacing = self._read_pacing()
         for name in twitter_posts_auto.PACING_ARGUMENTS:
             option = name.replace("_", "-")
-            value = self.query_one(f"#{option}", Input).value.strip()
             default = getattr(twitter_posts_auto.DEFAULT_PACING, name)
-            try:
-                pacing_values[name] = int(value) if value else default
-            except ValueError as err:
-                raise ValueError(
-                    "Enter whole numbers for the download pacing settings."
-                ) from err
-            if pacing_values[name] != default:
-                flags.extend((f"--{option}", str(pacing_values[name])))
-        twitter_posts_auto.DownloadPacing(**pacing_values)
+            value = getattr(pacing, name)
+            if value != default or os.environ.get(f"X_{name.upper()}", "").strip():
+                flags.extend((f"--{option}", str(value)))
         return url, flags
 
     def _validate_setup(self) -> None:
@@ -501,6 +515,24 @@ class TwitterAutoApp(App[int]):
         if self.proc is not None or self.query_one("#start", Button).disabled:
             return
         url, flags = self._read_setup()
+        pacing = self._read_pacing()
+        if pacing != self._saved_pacing:
+            updates = pacing.to_env_updates()
+            try:
+                if twitter_posts_auto.profile_scan.update_dotenv_values(
+                    self.env_file, updates
+                ):
+                    self.settings.update(updates)
+                    self.notify(
+                        f"Saved download pacing to {self.env_file.name}.", timeout=3
+                    )
+                self._saved_pacing = pacing
+            except OSError as err:
+                self.notify(
+                    f"Could not save download pacing to {self.env_file.name}: {err}",
+                    severity="warning",
+                    timeout=5,
+                )
         url_input = self.query_one("#url-input", Input)
         if url_input.value.strip() != url:
             url_input.value = url
@@ -754,8 +786,9 @@ def main(argv: list[str] | None = None) -> int:
         return launch_login_check(
             "x", ig_auto.DEFAULT_ENV_FILE, reload_extension=args.reload_chrome_extension
         )
+    settings = ig_auto.load_dotenv_dict(ig_auto.DEFAULT_ENV_FILE) | os.environ
     try:
-        pacing = twitter_posts_auto.DownloadPacing.from_args(args)
+        pacing = twitter_posts_auto.DownloadPacing.from_env(settings, args)
     except ValueError as err:
         parser.error(str(err))
     with TemporaryDirectory(prefix="twitter-auto-") as run_dir:

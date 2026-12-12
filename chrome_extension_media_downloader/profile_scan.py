@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import fcntl
 import logging
+import os
 import re
-from collections.abc import Callable, Iterator
+import stat
+import tempfile
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +23,121 @@ T = TypeVar("T")
 
 SCAN_OPTIONS = (("Scan as you go", "as-you-go"), ("Full scan first", "full-first"))
 IG_FULL_SCAN_IDLE_SECONDS = 24.0
+PACING_ENV_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("batch_size", "BATCH_SIZE"),
+    ("item_delay_min", "ITEM_DELAY_MIN"),
+    ("item_delay_max", "ITEM_DELAY_MAX"),
+    ("delay_min", "DELAY_MIN"),
+    ("delay_max", "DELAY_MAX"),
+)
+_DOTENV_ASSIGN_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+def parse_env_int(env: Mapping[str, str], key: str, default: int | None) -> int | None:
+    """Parse an integer setting from env/.env, returning default when unset or blank."""
+    raw = env.get(key, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as err:
+        raise ValueError(
+            f"Invalid {key}={raw!r} in .env; expected a whole number."
+        ) from err
+
+
+def resolve_pacing_values(
+    prefix: str,
+    env: Mapping[str, str],
+    *,
+    defaults: Mapping[str, int | None],
+    overrides: Mapping[str, int | None] | None = None,
+) -> dict[str, int | None]:
+    """Resolve pacing fields with precedence: CLI override > env/.env > default."""
+    cli = overrides or {}
+    resolved: dict[str, int | None] = {}
+    for field_name, suffix in PACING_ENV_SUFFIXES:
+        cli_val = cli.get(field_name)
+        if cli_val is not None:
+            resolved[field_name] = cli_val
+        else:
+            resolved[field_name] = parse_env_int(
+                env, f"{prefix}_{suffix}", defaults[field_name]
+            )
+    return resolved
+
+
+def pacing_env_updates(
+    prefix: str,
+    *,
+    batch_size: int | None,
+    item_delay_min: int,
+    item_delay_max: int,
+    delay_min: int,
+    delay_max: int,
+) -> dict[str, str]:
+    """Serialize pacing fields into prefixed .env KEY=VALUE pairs."""
+    return {
+        f"{prefix}_BATCH_SIZE": "" if batch_size is None else str(batch_size),
+        f"{prefix}_ITEM_DELAY_MIN": str(item_delay_min),
+        f"{prefix}_ITEM_DELAY_MAX": str(item_delay_max),
+        f"{prefix}_DELAY_MIN": str(delay_min),
+        f"{prefix}_DELAY_MAX": str(delay_max),
+    }
+
+
+def update_dotenv_values(path: Path, updates: Mapping[str, str]) -> bool:
+    """Update or append KEY=VALUE entries in a .env file atomically.
+
+    Preserves existing comments, blank lines, ordering, unrelated variables, and
+    file permissions. Returns True if the file was created or changed.
+    """
+    if not updates:
+        return False
+    exists = path.is_file()
+    original = path.read_text(encoding="utf-8") if exists else ""
+    lines = original.splitlines(keepends=True)
+
+    last_index: dict[str, int] = {}
+    for idx, line in enumerate(lines):
+        match = _DOTENV_ASSIGN_RE.match(line)
+        if match and match.group(2) in updates:
+            last_index[match.group(2)] = idx
+
+    for key, idx in last_index.items():
+        line = lines[idx]
+        eol = "\r\n" if line.endswith("\r\n") else "\n"
+        match = _DOTENV_ASSIGN_RE.match(line)
+        lead = match.group(1) if match else ""
+        lines[idx] = f"{lead}{key}={updates[key]}{eol}"
+
+    missing = [(key, value) for key, value in updates.items() if key not in last_index]
+    if missing:
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            lines[-1] = lines[-1] + "\n"
+        for key, value in missing:
+            lines.append(f"{key}={value}\n")
+
+    new_content = "".join(lines)
+    if exists and new_content == original:
+        return False
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode = path.stat().st_mode if exists else None
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(new_content)
+        if existing_mode is not None:
+            os.chmod(tmp_path, stat.S_IMODE(existing_mode))
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return True
 
 
 def add_scan_mode(parser: argparse.ArgumentParser) -> None:

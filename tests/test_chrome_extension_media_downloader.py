@@ -1377,3 +1377,215 @@ def test_ig_saved_collection_url_detection_normalization_and_checkpoints(
             assert not app.query_one("#start-btn", Button).disabled
 
     asyncio.run(scenario())
+
+
+def test_update_dotenv_values_preserves_comments_permissions_and_other_keys(
+    tmp_path: Path,
+) -> None:
+    import stat
+
+    from chrome_extension_media_downloader import profile_scan
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# Shared config\n"
+        "IG_URL=https://www.instagram.com/demo/\n"
+        "# IG_DELAY_MIN=99\n"
+        "IG_DELAY_MIN=5\n"
+        "X_DELAY_MIN=9\n",
+        encoding="utf-8",
+    )
+    env_file.chmod(0o600)
+
+    changed = profile_scan.update_dotenv_values(
+        env_file,
+        {
+            "IG_BATCH_SIZE": "4",
+            "IG_DELAY_MIN": "3",
+        },
+    )
+    assert changed is True
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert env_file.read_text(encoding="utf-8") == (
+        "# Shared config\n"
+        "IG_URL=https://www.instagram.com/demo/\n"
+        "# IG_DELAY_MIN=99\n"
+        "IG_DELAY_MIN=3\n"
+        "X_DELAY_MIN=9\n"
+        "IG_BATCH_SIZE=4\n"
+    )
+
+    # Identical values should be a no-op.
+    assert (
+        profile_scan.update_dotenv_values(
+            env_file, {"IG_BATCH_SIZE": "4", "IG_DELAY_MIN": "3"}
+        )
+        is False
+    )
+
+
+def test_ig_auto_loads_and_persists_pacing_to_env_on_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrome_extension_media_downloader import profile_scan
+
+    for key in (
+        "IG_URL",
+        "URL",
+        "IG_BATCH_SIZE",
+        "IG_ITEM_DELAY_MIN",
+        "IG_ITEM_DELAY_MAX",
+        "IG_DELAY_MIN",
+        "IG_DELAY_MAX",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# Keep comment\n"
+        "IG_URL=https://www.instagram.com/demo_user/\n"
+        "IG_BATCH_SIZE=4\n"
+        "IG_ITEM_DELAY_MIN=2\n"
+        "IG_ITEM_DELAY_MAX=6\n"
+        "IG_DELAY_MIN=3\n"
+        "IG_DELAY_MAX=7\n"
+        "X_DELAY_MIN=9\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ig_auto, "SCRIPT_DIR", tmp_path)
+
+    class FakeProc:
+        pid = 99999
+        returncode: int | None = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    spawned: list[tuple[str, ...]] = []
+
+    async def fake_spawn(*cmd: str, **_kwargs: Any) -> FakeProc:
+        spawned.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(ig_auto.asyncio, "create_subprocess_exec", fake_spawn)
+
+    write_calls: list[dict[str, str]] = []
+    real_update = profile_scan.update_dotenv_values
+
+    def spy_update(path: Path, updates: Any) -> bool:
+        write_calls.append(dict(updates))
+        return real_update(path, updates)
+
+    monkeypatch.setattr(profile_scan, "update_dotenv_values", spy_update)
+
+    async def scenario() -> None:
+        app = ig_auto.IgAutoApp(env_file=env_file, state_dir=tmp_path)
+        async with app.run_test(size=(100, 44)) as pilot:
+            await pilot.pause()
+            # Pre-populated from .env
+            assert app.query_one("#batch-size", Input).value == "4"
+            assert app.query_one("#item-delay-min", Input).value == "2"
+            assert app.query_one("#item-delay-max", Input).value == "6"
+            assert app.query_one("#delay-min", Input).value == "3"
+            assert app.query_one("#delay-max", Input).value == "7"
+
+            # Starting without editing pacing should not rewrite .env.
+            await app._start_selected_run()
+            assert write_calls == []
+            assert len(spawned) == 1
+
+            # Returning to setup, changing pacing (including blank batch size), and starting persists to .env.
+            app.action_new_run()
+            app.query_one("#batch-size", Input).value = ""
+            app.query_one("#item-delay-min", Input).value = "1"
+            app.query_one("#item-delay-max", Input).value = "3"
+            app.query_one("#delay-min", Input).value = "2"
+            app.query_one("#delay-max", Input).value = "5"
+            await pilot.pause()
+            await app._start_selected_run()
+            assert len(write_calls) == 1
+            assert len(spawned) == 2
+
+    asyncio.run(scenario())
+
+    saved = ig_auto.load_dotenv_dict(env_file)
+    assert saved["IG_BATCH_SIZE"] == ""
+    assert saved["IG_ITEM_DELAY_MIN"] == "1"
+    assert saved["IG_ITEM_DELAY_MAX"] == "3"
+    assert saved["IG_DELAY_MIN"] == "2"
+    assert saved["IG_DELAY_MAX"] == "5"
+    assert saved["X_DELAY_MIN"] == "9"
+    assert "# Keep comment" in env_file.read_text(encoding="utf-8")
+
+    # Reloading picks up the persisted values; CLI overrides still win.
+    reloaded = ig_auto.IgAutoApp(env_file=env_file, state_dir=tmp_path)
+    assert reloaded.initial_pacing == ig_auto.DownloadPacing(
+        batch_size=None,
+        item_delay_min=1,
+        item_delay_max=3,
+        delay_min=2,
+        delay_max=5,
+    )
+    cli_args = ig_auto.build_parser().parse_args(["--delay-min", "4"])
+    overridden = ig_auto.DownloadPacing.from_env(saved, cli_args)
+    assert overridden == ig_auto.DownloadPacing(
+        batch_size=None,
+        item_delay_min=1,
+        item_delay_max=3,
+        delay_min=4,
+        delay_max=5,
+    )
+
+
+@pytest.mark.parametrize("worker", [ig_posts_auto, ig_reels_auto])
+def test_ig_workers_load_pacing_from_env_and_respect_cli_override(
+    worker: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.sync_api",
+        SimpleNamespace(
+            Error=RuntimeError, TimeoutError=TimeoutError, sync_playwright=lambda: None
+        ),
+    )
+    for key in (
+        "IG_URL",
+        "URL",
+        "IG_BATCH_SIZE",
+        "IG_ITEM_DELAY_MIN",
+        "IG_ITEM_DELAY_MAX",
+        "IG_DELAY_MIN",
+        "IG_DELAY_MAX",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "IG_URL=https://www.instagram.com/demo_user/\n"
+        "IG_DELAY_MIN=12\n"
+        "IG_DELAY_MAX=5\n",
+        encoding="utf-8",
+    )
+    # Invalid .env range fails validation in run_automation (returns 2).
+    bad_args = worker.build_parser().parse_args(["--env-file", str(env_file)])
+    assert worker.run_automation(bad_args) == 2
+
+    # Valid CLI flags override the invalid .env range and get past pacing validation.
+    for key in ("IG_URL", "IG_DELAY_MIN", "IG_DELAY_MAX"):
+        monkeypatch.delenv(key, raising=False)
+    ok_args = worker.build_parser().parse_args(
+        ["--env-file", str(env_file), "--delay-min", "2", "--delay-max", "4"]
+    )
+    # Reaches ensure_chrome (proving pacing validation succeeded) and returns 2 on RuntimeError.
+    called: list[bool] = []
+
+    def stop_at_chrome(*_a: Any, **_kw: Any) -> Any:
+        called.append(True)
+        raise RuntimeError("stop-after-validation")
+
+    monkeypatch.setattr(worker, "ensure_chrome", stop_at_chrome)
+    assert worker.run_automation(ok_args) == 2
+    assert called == [True]

@@ -18,9 +18,11 @@ from media_metadata.v2._patterns import (
 )
 from media_metadata.v2.check_media_compliance import (
     MAX_PROGRESS_LINES,
+    FileAudit,
     audit_directories,
     build_fix_tasks,
     evaluate_file_metadata,
+    fix_and_verify_items,
     format_audit_entry,
     format_progress_lines,
 )
@@ -535,3 +537,102 @@ def test_mp4_quicktime_utc_tags_match_offset_and_z_filenames(
         evaluate_file_metadata(mp4_z_old, fn_z_old, z_written_as_plus8, None).reason
         == "compliant"
     )
+
+
+def test_fix_and_verify_items_backup_cleanup_and_error_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    patterns, _ = load_patterns_with_source()
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    f_ok = dir_a / "260102_will_pass.jpg"
+    f_still_bad = dir_a / "260102_still_bad.jpg"
+    f_write_err = dir_b / "260102_write_err.jpg"
+    f_ok.write_bytes(b"original-ok")
+    f_still_bad.write_bytes(b"original-still-bad")
+    f_write_err.write_bytes(b"original-write-err")
+
+    # Pre-create an existing file in dir_a/processed/error/ to verify collision safety.
+    existing_err_dir = dir_a / "processed" / "error"
+    existing_err_dir.mkdir(parents=True)
+    (existing_err_dir / f_still_bad.name).write_bytes(b"older-error-backup")
+
+    from media_metadata.v2 import check_media_compliance
+
+    def fake_write_batch(executable, tasks, batch_size=25, on_progress=None):
+        results = []
+        for task in tasks:
+            path = task[0]
+            if path == f_write_err:
+                results.append((path, False, "Error: Not a valid JPG"))
+            else:
+                path.write_bytes(b"mutated-by-exiftool")
+                results.append((path, True, None))
+        return results
+
+    def fake_read_all(executable, paths, batch_size=50, on_progress=None):
+        out = {}
+        for path in paths:
+            if path == f_ok:
+                out[path.resolve()] = (
+                    {"EXIF:DateTimeOriginal": "2026:01:02 00:00:00+08:00"},
+                    None,
+                )
+            elif path == f_still_bad:
+                out[path.resolve()] = (
+                    {"EXIF:DateTimeOriginal": "2026:01:09 00:00:00+08:00"},
+                    None,
+                )
+        return out
+
+    monkeypatch.setattr(
+        check_media_compliance, "write_timestamps_batch", fake_write_batch
+    )
+    monkeypatch.setattr(check_media_compliance, "read_all_timestamps", fake_read_all)
+
+    items = [
+        FileAudit(
+            path=path,
+            reason="timestamp_mismatch",
+            filename_match=parse_filename_timestamp(path.name, patterns),
+        )
+        for path in (f_ok, f_still_bad, f_write_err)
+    ]
+
+    progress_log: list[tuple[int, int, int, int, str]] = []
+    outcomes = fix_and_verify_items(
+        "/usr/bin/exiftool",
+        items,
+        batch_size=10,
+        on_progress=lambda d, t, v, f, msg: progress_log.append((d, t, v, f, msg)),
+    )
+
+    assert len(outcomes) == 3
+    # 1. f_ok: source updated & kept, backup copy deleted, processed/ folder kept.
+    assert outcomes[0].ok is True
+    assert f_ok.read_bytes() == b"mutated-by-exiftool"
+    assert (dir_a / "processed").is_dir()
+    assert not (dir_a / "processed" / f_ok.name).exists()
+
+    # 2. f_still_bad: source deleted, original backup moved to processed/error/ without overwriting existing file.
+    assert outcomes[1].ok is False
+    assert not f_still_bad.exists()
+    assert not (dir_a / "processed" / f_still_bad.name).exists()
+    assert (existing_err_dir / f_still_bad.name).read_bytes() == b"older-error-backup"
+    assert outcomes[1].error_backup == existing_err_dir / "260102_still_bad (1).jpg"
+    assert outcomes[1].error_backup.read_bytes() == b"original-still-bad"
+
+    # 3. f_write_err: source deleted, original backup moved into dir_b/processed/error/.
+    assert outcomes[2].ok is False
+    assert not f_write_err.exists()
+    assert (dir_b / "processed").is_dir()
+    assert not (dir_b / "processed" / f_write_err.name).exists()
+    assert outcomes[2].error_backup == dir_b / "processed" / "error" / f_write_err.name
+    assert outcomes[2].error_backup.read_bytes() == b"original-write-err"
+
+    assert progress_log[-1][:4] == (3, 3, 1, 2)

@@ -34,6 +34,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -161,10 +162,69 @@ class DownloadPacing:
     def from_args(cls, args: argparse.Namespace) -> DownloadPacing:
         return cls(
             batch_size=args.batch_size,
-            item_delay_min=args.item_delay_min,
-            item_delay_max=args.item_delay_max,
-            delay_min=args.delay_min,
-            delay_max=args.delay_max,
+            item_delay_min=(
+                DEFAULT_PACING.item_delay_min
+                if args.item_delay_min is None
+                else args.item_delay_min
+            ),
+            item_delay_max=(
+                DEFAULT_PACING.item_delay_max
+                if args.item_delay_max is None
+                else args.item_delay_max
+            ),
+            delay_min=(
+                DEFAULT_PACING.delay_min if args.delay_min is None else args.delay_min
+            ),
+            delay_max=(
+                DEFAULT_PACING.delay_max if args.delay_max is None else args.delay_max
+            ),
+        )
+
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str],
+        args: argparse.Namespace | None = None,
+    ) -> DownloadPacing:
+        overrides = (
+            {
+                "batch_size": args.batch_size,
+                "item_delay_min": args.item_delay_min,
+                "item_delay_max": args.item_delay_max,
+                "delay_min": args.delay_min,
+                "delay_max": args.delay_max,
+            }
+            if args is not None
+            else None
+        )
+        resolved = profile_scan.resolve_pacing_values(
+            "IG",
+            env,
+            defaults={
+                "batch_size": DEFAULT_PACING.batch_size,
+                "item_delay_min": DEFAULT_PACING.item_delay_min,
+                "item_delay_max": DEFAULT_PACING.item_delay_max,
+                "delay_min": DEFAULT_PACING.delay_min,
+                "delay_max": DEFAULT_PACING.delay_max,
+            },
+            overrides=overrides,
+        )
+        return cls(
+            batch_size=resolved["batch_size"],
+            item_delay_min=int(resolved["item_delay_min"]),  # type: ignore[arg-type]
+            item_delay_max=int(resolved["item_delay_max"]),  # type: ignore[arg-type]
+            delay_min=int(resolved["delay_min"]),  # type: ignore[arg-type]
+            delay_max=int(resolved["delay_max"]),  # type: ignore[arg-type]
+        )
+
+    def to_env_updates(self) -> dict[str, str]:
+        return profile_scan.pacing_env_updates(
+            "IG",
+            batch_size=self.batch_size,
+            item_delay_min=self.item_delay_min,
+            item_delay_max=self.item_delay_max,
+            delay_min=self.delay_min,
+            delay_max=self.delay_max,
         )
 
 
@@ -179,31 +239,43 @@ def add_pacing_arguments(parser: argparse.ArgumentParser) -> None:
         "--batch-size",
         type=int,
         default=None,
-        help="Optional items per batch for Posts/Reels (default: one visual grid row).",
+        help="Optional items per batch for Posts/Reels (overrides IG_BATCH_SIZE in .env; default: one visual grid row).",
     )
     parser.add_argument(
         "--item-delay-min",
         type=int,
-        default=DEFAULT_PACING.item_delay_min,
-        help=f"Minimum seconds between download attempts (default: {DEFAULT_PACING.item_delay_min}).",
+        default=None,
+        help=(
+            f"Minimum seconds between download attempts "
+            f"(overrides IG_ITEM_DELAY_MIN in .env; default: {DEFAULT_PACING.item_delay_min})."
+        ),
     )
     parser.add_argument(
         "--item-delay-max",
         type=int,
-        default=DEFAULT_PACING.item_delay_max,
-        help=f"Maximum seconds between download attempts (default: {DEFAULT_PACING.item_delay_max}).",
+        default=None,
+        help=(
+            f"Maximum seconds between download attempts "
+            f"(overrides IG_ITEM_DELAY_MAX in .env; default: {DEFAULT_PACING.item_delay_max})."
+        ),
     )
     parser.add_argument(
         "--delay-min",
         type=int,
-        default=DEFAULT_PACING.delay_min,
-        help=f"Minimum minutes between rows/batches (default: {DEFAULT_PACING.delay_min}).",
+        default=None,
+        help=(
+            f"Minimum minutes between rows/batches "
+            f"(overrides IG_DELAY_MIN in .env; default: {DEFAULT_PACING.delay_min})."
+        ),
     )
     parser.add_argument(
         "--delay-max",
         type=int,
-        default=DEFAULT_PACING.delay_max,
-        help=f"Maximum minutes between rows/batches (default: {DEFAULT_PACING.delay_max}).",
+        default=None,
+        help=(
+            f"Maximum minutes between rows/batches "
+            f"(overrides IG_DELAY_MAX in .env; default: {DEFAULT_PACING.delay_max})."
+        ),
     )
 
 
@@ -485,13 +557,25 @@ def build_child_command(
         cmd.extend(("--scan-mode", scan_mode))
         if pacing.batch_size is not None:
             cmd.extend(("--batch-size", str(pacing.batch_size)))
-        if pacing.item_delay_min != DEFAULT_PACING.item_delay_min:
+        if (
+            pacing.item_delay_min != DEFAULT_PACING.item_delay_min
+            or os.environ.get("IG_ITEM_DELAY_MIN", "").strip()
+        ):
             cmd.extend(("--item-delay-min", str(pacing.item_delay_min)))
-        if pacing.item_delay_max != DEFAULT_PACING.item_delay_max:
+        if (
+            pacing.item_delay_max != DEFAULT_PACING.item_delay_max
+            or os.environ.get("IG_ITEM_DELAY_MAX", "").strip()
+        ):
             cmd.extend(("--item-delay-max", str(pacing.item_delay_max)))
-        if pacing.delay_min != DEFAULT_PACING.delay_min:
+        if (
+            pacing.delay_min != DEFAULT_PACING.delay_min
+            or os.environ.get("IG_DELAY_MIN", "").strip()
+        ):
             cmd.extend(("--delay-min", str(pacing.delay_min)))
-        if pacing.delay_max != DEFAULT_PACING.delay_max:
+        if (
+            pacing.delay_max != DEFAULT_PACING.delay_max
+            or os.environ.get("IG_DELAY_MAX", "").strip()
+        ):
             cmd.extend(("--delay-max", str(pacing.delay_max)))
     if reload_extension:
         cmd.append("--reload-chrome-extension")
@@ -631,7 +715,7 @@ class IgAutoApp(App[int]):
         initial_url: str = "",
         reload_extension: bool = False,
         scan_mode: str = "as-you-go",
-        pacing: DownloadPacing = DEFAULT_PACING,
+        pacing: DownloadPacing | None = None,
         env_file: Path = DEFAULT_ENV_FILE,
         state_dir: Path = DEFAULT_STATE_DIR,
     ) -> None:
@@ -640,9 +724,14 @@ class IgAutoApp(App[int]):
         self.env_file = env_file
         self.state_dir = state_dir
         self.scan_mode = scan_mode
-        self.initial_pacing = pacing
         self.pause_requested: bool = False
         self.env_values = load_dotenv_dict(env_file)
+        self.initial_pacing = (
+            pacing
+            if pacing is not None
+            else DownloadPacing.from_env(self.env_values | os.environ)
+        )
+        self._saved_pacing: DownloadPacing = self.initial_pacing
         self.initial_url = (
             initial_url.strip()
             or os.environ.get("IG_URL", "").strip()
@@ -999,6 +1088,22 @@ class IgAutoApp(App[int]):
             except ValueError:
                 self._refresh_pacing_validation()
                 return
+            if pacing != self._saved_pacing:
+                updates = pacing.to_env_updates()
+                try:
+                    if profile_scan.update_dotenv_values(self.env_file, updates):
+                        self.env_values.update(updates)
+                        self.notify(
+                            f"Saved download pacing to {self.env_file.name}.",
+                            timeout=3,
+                        )
+                    self._saved_pacing = pacing
+                except OSError as err:
+                    self.notify(
+                        f"Could not save download pacing to {self.env_file.name}: {err}",
+                        severity="warning",
+                        timeout=5,
+                    )
         mode_set = self.query_one("#mode-set", RadioSet)
         verbose = (
             mode_set.pressed_button is not None
@@ -1075,11 +1180,20 @@ class IgAutoApp(App[int]):
             summary_path.stat().st_mtime if summary_path.is_file() else 0.0
         )
 
+        child_env = None
+        if (
+            action.key in PAUSABLE_ACTIONS
+            and pacing.batch_size is None
+            and "IG_BATCH_SIZE" in os.environ
+        ):
+            child_env = {**os.environ, "IG_BATCH_SIZE": ""}
+
         self.proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             start_new_session=True,
+            env=child_env,
         )
         self.proc_pgid = self.proc.pid
         self.stopping = False
@@ -1324,8 +1438,9 @@ def main(argv: list[str] | None = None) -> int:
         return launch_login_check(
             "ig", args.env_file, reload_extension=args.reload_chrome_extension
         )
+    env_values = load_dotenv_dict(args.env_file) | os.environ
     try:
-        pacing = DownloadPacing.from_args(args)
+        pacing = DownloadPacing.from_env(env_values, args)
     except ValueError as err:
         parser.error(str(err))
     app = IgAutoApp(

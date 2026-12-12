@@ -100,13 +100,20 @@ def test_compliance_app_fix_button_updates_without_rescan(
 
     def fake_write_batch(executable, items, batch_size=25, on_progress=None):
         called.append(len(items))
-        if on_progress is not None:
-            on_progress(1, 1, 1, 0, target.name)
         return [(target, True, None)]
+
+    def fake_read_all(executable, paths, batch_size=50, on_progress=None):
+        return {
+            target.resolve(): (
+                {"EXIF:DateTimeOriginal": "2026:01:02 00:00:00+08:00"},
+                None,
+            )
+        }
 
     monkeypatch.setattr(
         check_media_compliance, "write_timestamps_batch", fake_write_batch
     )
+    monkeypatch.setattr(check_media_compliance, "read_all_timestamps", fake_read_all)
 
     report = AuditReport(
         directories=[tmp_path],
@@ -151,10 +158,14 @@ def test_compliance_app_fix_button_updates_without_rescan(
             await pilot.pause()
             assert called == [1]
             assert btn.disabled is True
-            assert "Updated 1/1 (failed: 0)" in str(btn.label)
+            assert "Verified 1/1 (error: 0)" in str(btn.label)
             progress = str(pilot.app.query_one("#progress_box", Static).render())
-            assert "ExifTool update finished: 1/1 updated, 0 failed" in progress
-            assert "no rescan performed" in progress
+            assert (
+                "ExifTool update finished: 1/1 compliant (backups deleted)" in progress
+            )
+            assert (tmp_path / "processed").is_dir()
+            assert not (tmp_path / "processed" / target.name).exists()
+            assert target.exists()
 
     asyncio.run(scenario())
 

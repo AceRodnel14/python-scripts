@@ -893,12 +893,34 @@ def run_automation(args: argparse.Namespace) -> int:
     def notify(msg: str) -> None:
         send_discord(webhook_url, msg, dry_run=args.dry_run)
 
-    batch_size = getattr(args, "batch_size", None)
     try:
+        pacing = profile_scan.resolve_pacing_values(
+            "IG",
+            os.environ,
+            defaults={
+                "batch_size": None,
+                "item_delay_min": DEFAULT_ITEM_DELAY_MIN_SECONDS,
+                "item_delay_max": DEFAULT_ITEM_DELAY_MAX_SECONDS,
+                "delay_min": DEFAULT_DELAY_MIN_MINUTES,
+                "delay_max": DEFAULT_DELAY_MAX_MINUTES,
+            },
+            overrides={
+                "batch_size": getattr(args, "batch_size", None),
+                "item_delay_min": getattr(args, "item_delay_min", None),
+                "item_delay_max": getattr(args, "item_delay_max", None),
+                "delay_min": getattr(args, "delay_min", None),
+                "delay_max": getattr(args, "delay_max", None),
+            },
+        )
+        batch_size = pacing["batch_size"]
+        row_delay_min = int(pacing["delay_min"])  # type: ignore[arg-type]
+        row_delay_max = int(pacing["delay_max"])  # type: ignore[arg-type]
+        item_delay_min = int(pacing["item_delay_min"])  # type: ignore[arg-type]
+        item_delay_max = int(pacing["item_delay_max"])  # type: ignore[arg-type]
         if batch_size is not None and batch_size < 1:
             raise ValueError(f"--batch-size must be >= 1 (got {batch_size}).")
-        choose_row_delay_minutes(args.delay_min, args.delay_max)
-        choose_item_delay_seconds(args.item_delay_min, args.item_delay_max)
+        choose_row_delay_minutes(row_delay_min, row_delay_max)
+        choose_item_delay_seconds(item_delay_min, item_delay_max)
         cdp_port = resolve_cdp_port(args.cdp_port)
     except ValueError as err:
         log.error("%s", err)
@@ -1247,7 +1269,7 @@ def run_automation(args: argparse.Namespace) -> int:
                 sequenced, batch_size, paused
             ):
                 if rows_completed > starting_rows:
-                    delay_min = choose_row_delay_minutes(args.delay_min, args.delay_max)
+                    delay_min = choose_row_delay_minutes(row_delay_min, row_delay_max)
                     if args.dry_run:
                         log.info(
                             "[dry-run] Would sleep %d minute(s) after %s %d before %s %d.",
@@ -1338,7 +1360,7 @@ def run_automation(args: argparse.Namespace) -> int:
                         flush_summary("running")
                         if col_idx < len(current_row):
                             item_delay = choose_item_delay_seconds(
-                                args.item_delay_min, args.item_delay_max
+                                item_delay_min, item_delay_max
                             )
                             log.info(
                                 "[dry-run] Would sleep %d second(s) before next reel.",
@@ -1480,7 +1502,7 @@ def run_automation(args: argparse.Namespace) -> int:
 
                     if col_idx < len(current_row):
                         item_delay = choose_item_delay_seconds(
-                            args.item_delay_min, args.item_delay_max
+                            item_delay_min, item_delay_max
                         )
                         if item_delay > 0:
                             log.info(
@@ -1619,31 +1641,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch-size",
         type=int,
         default=None,
-        help="Optional number of reels per batch (default: one visual grid row).",
+        help="Optional number of reels per batch (overrides IG_BATCH_SIZE in .env; default: one visual grid row).",
     )
     parser.add_argument(
         "--delay-min",
         type=int,
-        default=DEFAULT_DELAY_MIN_MINUTES,
-        help=f"Minimum whole-minute randomized delay between rows (default: {DEFAULT_DELAY_MIN_MINUTES}).",
+        default=None,
+        help=f"Minimum whole-minute randomized delay between rows (overrides IG_DELAY_MIN in .env; default: {DEFAULT_DELAY_MIN_MINUTES}).",
     )
     parser.add_argument(
         "--delay-max",
         type=int,
-        default=DEFAULT_DELAY_MAX_MINUTES,
-        help=f"Maximum whole-minute randomized delay between rows (default: {DEFAULT_DELAY_MAX_MINUTES}).",
+        default=None,
+        help=f"Maximum whole-minute randomized delay between rows (overrides IG_DELAY_MAX in .env; default: {DEFAULT_DELAY_MAX_MINUTES}).",
     )
     parser.add_argument(
         "--item-delay-min",
         type=int,
-        default=DEFAULT_ITEM_DELAY_MIN_SECONDS,
-        help=f"Minimum whole-second randomized delay between reels in a row (default: {DEFAULT_ITEM_DELAY_MIN_SECONDS}).",
+        default=None,
+        help=f"Minimum whole-second randomized delay between reels in a row (overrides IG_ITEM_DELAY_MIN in .env; default: {DEFAULT_ITEM_DELAY_MIN_SECONDS}).",
     )
     parser.add_argument(
         "--item-delay-max",
         type=int,
-        default=DEFAULT_ITEM_DELAY_MAX_SECONDS,
-        help=f"Maximum whole-second randomized delay between reels in a row (default: {DEFAULT_ITEM_DELAY_MAX_SECONDS}).",
+        default=None,
+        help=f"Maximum whole-second randomized delay between reels in a row (overrides IG_ITEM_DELAY_MAX in .env; default: {DEFAULT_ITEM_DELAY_MAX_SECONDS}).",
     )
     parser.add_argument(
         "--max-rows",

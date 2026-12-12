@@ -15,7 +15,8 @@ def copy_without_replacing(source: Path, target: Path) -> None:
             target.hardlink_to(staged)
 
 
-def archive_file(source: Path, directory: Path) -> Path:
+def backup_file(source: Path, directory: Path) -> Path:
+    """Copy source into directory without replacing an existing target; keep source."""
     directory.mkdir(exist_ok=True)
     target = directory / source.name
     suffix = 0
@@ -28,5 +29,10 @@ def archive_file(source: Path, directory: Path) -> Path:
             suffix += 1
             target = directory / f"{source.stem} ({suffix}){source.suffix}"
         else:
-            source.unlink()
             return target
+
+
+def archive_file(source: Path, directory: Path) -> Path:
+    target = backup_file(source, directory)
+    source.unlink()
+    return target
