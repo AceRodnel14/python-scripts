@@ -1114,7 +1114,8 @@ def test_x_summary_includes_ig_style_bottom_summary(tmp_path: Path) -> None:
     progress = twitter_posts_auto.RunProgress(
         "https://x.com/demo", summary_path, batch_size=5
     )
-    progress.attempted = 6
+    progress.attempted = 7
+    progress.saved_posts = 6
     progress.saved = 12
     progress.expected = 12
     progress.warnings = 1
@@ -1122,6 +1123,7 @@ def test_x_summary_includes_ig_style_bottom_summary(tmp_path: Path) -> None:
     progress.update("Running", "Waiting 10s before the next download.")
 
     text = summary_path.read_text(encoding="utf-8")
+    assert "Posts attempted: 7\n" in text
     assert "Summary:\n" in text
     assert "  Status: running (elapsed: " in text
     assert (
@@ -1287,7 +1289,8 @@ def test_x_discord_notifications_cover_item_failures_warnings_and_run_summary(
 def test_x_format_run_notification_matches_ig_emojis() -> None:
     profile = "https://x.com/NASA"
     progress = twitter_posts_auto.RunProgress(profile, batch_size=5)
-    progress.attempted = 3
+    progress.attempted = 4
+    progress.saved_posts = 3
     progress.saved = 7
     progress.expected = 7
 
@@ -2088,3 +2091,103 @@ def test_click_download_raises_runtime_error_when_clicks_stay_blocked(
 
     with pytest.raises(RuntimeError, match="blocked clicks"):
         twitter_posts_auto.click_download(FakePage(), FakeButton(), timeout=0.3)
+
+
+def test_search_media_tile_downloads_directly_on_grid_without_detail_tab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    worker = twitter_posts_auto
+    post1 = "https://x.com/archive4itzy/status/101"
+    post2 = "https://x.com/archive4itzy/status/102"
+    tile1 = f"{post1}/photo/1"
+    tile2 = f"{post2}/photo/1"
+
+    listing = MagicMock(url="https://x.com/search?q=from%3Aarchive4itzy&f=media")
+    tile_buttons: dict[str, MagicMock] = {}
+    hovered: list[str] = []
+
+    def fake_tile_link(_page: object, tile: str) -> MagicMock:
+        link = MagicMock()
+        link.hover.side_effect = lambda **_kw: hovered.append(tile)
+        btn = tile_buttons.setdefault(tile, MagicMock())
+        btn.is_visible.return_value = True
+        link.locator.return_value = btn
+        return link
+
+    detail_opened = False
+
+    def fail_detail_tab() -> MagicMock:
+        nonlocal detail_opened
+        detail_opened = True
+        raise AssertionError("Should not open a detail tab for direct grid downloads")
+
+    summaries_during_wait: list[str] = []
+    progress = worker.RunProgress(listing.url, tmp_path / "summary.txt")
+
+    def fake_sleep(seconds: float, stop_check=None) -> bool:
+        assert seconds == 12
+        assert progress.path is not None
+        summaries_during_wait.append(progress.path.read_text(encoding="utf-8"))
+        return bool(stop_check and stop_check())
+
+    clicks = iter(
+        [
+            worker.DownloadResult(1, 1, "Saved x.com/one.jpg. Date set."),
+            worker.DownloadResult(2, 2, "Saved 2 of 2 files. Dates set."),
+        ]
+    )
+    monkeypatch.setattr(worker, "tile_link", fake_tile_link)
+    monkeypatch.setattr(worker, "resolved_attachments", MagicMock(return_value=None))
+    monkeypatch.setattr(worker, "click_download", lambda _p, _b, _t: next(clicks))
+    monkeypatch.setattr(worker.media_downloader, "sleep_interruptible", fake_sleep)
+
+    args = Namespace(
+        pacing=worker.DownloadPacing(5, 12, 12, 0, 0),
+        timeout=5,
+        login_timeout=5,
+        limit=None,
+        max_posts=None,
+        setup_only=False,
+        webhook_url=None,
+    )
+    checkpoint = worker.Checkpoint(tmp_path / "state.json", {})
+    targets = [
+        worker.PostTarget(post1, (tile1,), kind=None, kinds=("photo",), tile=tile1),
+        worker.PostTarget(post2, (tile2,), kind=None, kinds=("photo",), tile=tile2),
+    ]
+
+    assert (
+        worker.download_posts(
+            listing,
+            iter(targets),
+            args,
+            lambda: False,
+            checkpoint=checkpoint,
+            progress=progress,
+            detail_tab=fail_detail_tab,
+        )
+        == 0
+    )
+    assert not detail_opened
+    assert hovered == [tile1, tile2]
+    assert len(summaries_during_wait) == 1
+    assert "Posts attempted: 2\n" in summaries_during_wait[0]
+    assert (
+        "  Downloaded: 1 post, 1 media file (expected 1 — MATCH) across 1 batch"
+        in summaries_during_wait[0]
+    )
+    assert "  Note: Waiting 12s before the next download." in summaries_during_wait[0]
+
+    final_summary = (tmp_path / "summary.txt").read_text(encoding="utf-8")
+    assert (
+        "  Downloaded: 2 posts, 3 media files (expected 3 — MATCH) across 1 batch"
+        in final_summary
+    )
+    assert progress.saved_posts == 2
+    assert progress.saved == 3
+    assert checkpoint.is_complete("101", None)
+    assert checkpoint.is_complete("102", None)
+    assert "event.preventDefault();" in worker.CLICK_READY_PROBE_JS

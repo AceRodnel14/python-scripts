@@ -414,6 +414,8 @@ class RunProgress:
     url: str
     path: Path | None = None
     saved: int = 0
+    saved_posts: int = 0
+    saved_post_ids: set[str] = field(default_factory=set)
     expected: int = 0
     attempted: int = 0
     skipped: int = 0
@@ -486,8 +488,8 @@ class RunProgress:
             lines.extend(self.results)
         elapsed = int(max(0.0, time.monotonic() - self.started_at))
         batch_suffix = ""
-        if self.batch_size and self.attempted:
-            batches = (self.attempted + self.batch_size - 1) // self.batch_size
+        if self.batch_size and self.saved_posts:
+            batches = (self.saved_posts + self.batch_size - 1) // self.batch_size
             batch_suffix = (
                 f" across {media_downloader.pluralize(batches, 'batch', 'batches')}"
             )
@@ -497,7 +499,7 @@ class RunProgress:
                 "Summary:",
                 f"  Status: {status.lower()} (elapsed: {media_downloader.format_duration(elapsed)})",
                 (
-                    f"  Downloaded: {media_downloader.pluralize(self.attempted, 'post')}, "
+                    f"  Downloaded: {media_downloader.pluralize(self.saved_posts, 'post')}, "
                     f"{media_downloader.pluralize(self.saved, 'media file')} "
                     f"(expected {expected_total} — {match_label}){batch_suffix}"
                 ),
@@ -930,6 +932,44 @@ def timeline_posts(
             )
 
 
+READ_GRID_TILES_JS = """links => {
+    const items = links.map((link, index) => {
+        const rect = link.getBoundingClientRect();
+        return {
+            href: link.href,
+            top: rect.top + window.scrollY,
+            left: rect.left + window.scrollX,
+            height: rect.height || 0,
+            index,
+        };
+    });
+    const byTop = [...items].sort(
+        (a, b) => a.top - b.top || a.left - b.left || a.index - b.index
+    );
+    const rows = [];
+    for (const item of byTop) {
+        if (!rows.length) {
+            rows.push([item]);
+            continue;
+        }
+        const current = rows[rows.length - 1];
+        const refTop = current[0].top;
+        const tolerance = Math.max(20, (current[0].height || item.height || 100) * 0.4);
+        if (Math.abs(item.top - refTop) <= tolerance) {
+            current.push(item);
+        } else {
+            rows.push([item]);
+        }
+    }
+    const ordered = [];
+    for (const row of rows) {
+        row.sort((a, b) => a.left - b.left || a.top - b.top || a.index - b.index);
+        for (const item of row) ordered.push(item.href);
+    }
+    return ordered;
+}"""
+
+
 def photo_grid_posts(
     page: Page, handle: str, timeout: float, pause_requested: Callable[[], bool]
 ) -> Iterator[PostTarget]:
@@ -940,7 +980,7 @@ def photo_grid_posts(
     tiles.or_(empty).first.wait_for(state="visible", timeout=timeout * 1000)
 
     def read_tiles() -> list[str]:
-        return tiles.evaluate_all("links => links.map(link => link.href)")
+        return tiles.evaluate_all(READ_GRID_TILES_JS)
 
     seen: set[str] = set()
     for batch in scroll_batches(page, read_tiles, pause_requested):
@@ -981,6 +1021,7 @@ CLICK_READY_PROBE_JS = """button => {
     let reached = false;
     probe.addEventListener('click', event => {
         reached = true;
+        event.preventDefault();
         event.stopPropagation();
     });
     try {
@@ -1077,14 +1118,18 @@ def post_article(
     return None if in_timeline else main.first
 
 
+def tile_link(page: Page, tile: str) -> Locator:
+    path = urlsplit(tile).path
+    return (
+        page.locator(f'a[href$="{path}"], a[href*="{path}?"], a[href$="{path}/"]')
+        .filter(has=page.locator(TILE_BUTTON))
+        .first
+    )
+
+
 def scan_button(page: Page, target: PostTarget, post_id: str) -> Locator | None:
     if target.tile:
-        path = urlsplit(target.tile).path
-        return (
-            page.locator(f'a[href$="{path}"], a[href*="{path}?"], a[href$="{path}/"]')
-            .filter(has=page.locator(TILE_BUTTON))
-            .first.locator(TILE_BUTTON)
-        )
+        return tile_link(page, target.tile).locator(TILE_BUTTON)
     article = post_article(page, post_id, in_timeline=True)
     return article.locator(POST_BUTTON).first if article is not None else None
 
@@ -1109,15 +1154,17 @@ def format_run_notification(status: str, url: str, progress: RunProgress) -> str
         int(max(0.0, time.monotonic() - progress.started_at))
     )
     batch_part = ""
-    if progress.batch_size and progress.attempted:
-        batches = (progress.attempted + progress.batch_size - 1) // progress.batch_size
+    if progress.batch_size and progress.saved_posts:
+        batches = (
+            progress.saved_posts + progress.batch_size - 1
+        ) // progress.batch_size
         batch_part = (
             f" across {media_downloader.pluralize(batches, 'batch', 'batches')}"
         )
     if status == "paused":
         msg = (
             f"⏸️ Paused X media download for {target_label} — "
-            f"{progress.attempted} post(s), {progress.saved} media downloaded so far"
+            f"{progress.saved_posts} post(s), {progress.saved} media downloaded so far"
             f"{batch_part} in {elapsed_str}."
         )
         if progress.skipped:
@@ -1131,13 +1178,13 @@ def format_run_notification(status: str, url: str, progress: RunProgress) -> str
     if progress.failures > 0:
         msg = (
             f"⚠️ X media download finished with unfinished downloads for {target_label} — "
-            f"{progress.attempted} post(s), {progress.saved} media downloaded "
+            f"{progress.saved_posts} post(s), {progress.saved} media downloaded "
             f"(expected {expected_total}){batch_part} in {elapsed_str}."
         )
     else:
         msg = (
             f"✅ All X media downloaded for {target_label} — "
-            f"{progress.attempted} post(s), {progress.saved} media downloaded"
+            f"{progress.saved_posts} post(s), {progress.saved} media downloaded"
             f"{batch_part} in {elapsed_str}."
         )
     if progress.skipped:
@@ -1283,6 +1330,18 @@ def download_post(
         if before_click():
             return None
         target_url = item_url or post
+        if on_scan_page and target.tile:
+            link = tile_link(page, target.tile)
+            try:
+                page.bring_to_front()
+                link.scroll_into_view_if_needed(timeout=5000)
+                link.hover(timeout=5000)
+            except PlaywrightError:
+                logging.debug(
+                    "Could not hover tile %s before download click",
+                    target.tile,
+                    exc_info=True,
+                )
         try:
             result = click_download(page, button, args.timeout)
         except PlaywrightError as err:
@@ -1291,6 +1350,9 @@ def download_post(
         progress.expected += result.total
         if result.saved:
             progress.saved += result.saved
+            if post_id not in progress.saved_post_ids:
+                progress.saved_post_ids.add(post_id)
+                progress.saved_posts += 1
             progress.first_saved_post = progress.first_saved_post or post
             progress.last_saved_post = post
         mismatch = result.saved != result.total
@@ -1446,9 +1508,7 @@ def download_post(
         items = discovered
         kinds = target.kinds
         exact = resolved_attachments(button, post, args.timeout)
-        if exact is None and (
-            target.tile or not items or kind is not None or args.limit is not None
-        ):
+        if exact is None and (not items or kind is not None or args.limit is not None):
             button, items, exact, kinds = open_post()
     if exact is not None:
         items = exact
@@ -2085,7 +2145,7 @@ def search_media_posts(
     tiles.or_(empty).first.wait_for(state="visible", timeout=args.timeout * 1000)
 
     def read_tiles() -> list[str]:
-        return tiles.evaluate_all("links => links.map(link => link.href)")
+        return tiles.evaluate_all(READ_GRID_TILES_JS)
 
     seen: set[str] = set()
     for batch in scroll_batches(page, read_tiles, pause_requested):
