@@ -333,10 +333,7 @@ def test_x_profile_sequence_keeps_mode_inventories(mode, tmp_path, monkeypatch):
             "scan video",
             "download video",
         ]
-    for kind in ("photo", "video"):
-        assert (tmp_path / f"x_demo_media_{kind}.txt").read_text().splitlines() == [
-            post
-        ]
+    assert (tmp_path / "x_posts_demo.txt").read_text().splitlines() == [post]
 
 
 def test_grid_keeps_a_row_together_across_lazy_load(tmp_path):
@@ -403,3 +400,58 @@ def test_rebatch_rows_splits_merges_and_respects_pause():
 
     with pytest.raises(ValueError, match="--batch-size"):
         list(profile_scan.rebatch_rows(iter(source), 0))
+
+
+def test_link_inventory_compacts_duplicates_and_migrates_legacy_files(tmp_path):
+    # Compacts existing file with exact duplicates, blank lines, and /p/ vs /reel/ same shortcode.
+    ig_txt = tmp_path / "ig_posts_demo.txt"
+    ig_txt.write_text(
+        "\n".join(
+            [
+                "https://www.instagram.com/p/AAA/",
+                "",
+                "https://www.instagram.com/reel/AAA/",
+                "https://www.instagram.com/reel/BBB/",
+                "https://www.instagram.com/p/AAA/",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    inv = profile_scan.LinkInventory(ig_txt)
+    inv.remember(
+        [
+            "https://www.instagram.com/p/BBB/",
+            "https://www.instagram.com/p/CCC/",
+        ]
+    )
+    assert ig_txt.read_text(encoding="utf-8").splitlines() == [
+        "https://www.instagram.com/p/AAA/",
+        "https://www.instagram.com/reel/BBB/",
+        "https://www.instagram.com/p/CCC/",
+    ]
+
+    # Migrates split legacy X files and deduplicates by numeric status ID across handle casing.
+    legacy_photo = tmp_path / "x_demo_media_photo.txt"
+    legacy_video = tmp_path / "x_demo_media_video.txt"
+    legacy_photo.write_text(
+        "https://x.com/Demo/status/101\nhttps://x.com/Demo/status/102\n",
+        encoding="utf-8",
+    )
+    legacy_video.write_text(
+        "https://x.com/demo/status/102\nhttps://x.com/demo/status/103\n",
+        encoding="utf-8",
+    )
+    unified = tmp_path / "x_posts_demo.txt"
+    x_inv = profile_scan.LinkInventory(
+        unified, legacy_paths=(legacy_photo, legacy_video)
+    )
+    x_inv.remember(
+        ["https://x.com/renamed/status/101", "https://x.com/demo/status/104"]
+    )
+    assert unified.read_text(encoding="utf-8").splitlines() == [
+        "https://x.com/Demo/status/101",
+        "https://x.com/Demo/status/102",
+        "https://x.com/demo/status/103",
+        "https://x.com/demo/status/104",
+    ]

@@ -293,23 +293,15 @@ def parse_toast_counts(
 
 
 def checkpoint_path_for(state_dir: Path, username: str) -> Path:
-    """Return the per-profile JSON checkpoint path for reels."""
-    safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", username.lower())
-    return state_dir / f"reels_{safe_user}.json"
+    """Return the shared per-profile JSON checkpoint path for posts and reels."""
+    return profile_scan.ig_checkpoint_path(state_dir, username)
 
 
-def load_checkpoint(path: Path) -> dict[str, Any] | None:
-    """Load an existing reels checkpoint JSON, or return None if absent/invalid."""
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        log.warning("Could not read checkpoint %s; starting fresh.", path)
-        return None
-    if not isinstance(data, dict) or not isinstance(data.get("completed_codes"), list):
-        return None
-    return profile_scan.repair_legacy_checkpoint(data)
+def load_checkpoint(
+    path: Path, *, legacy_paths: tuple[Path, ...] = ()
+) -> dict[str, Any] | None:
+    """Load an existing reels/posts checkpoint JSON, or return None if absent/invalid."""
+    return profile_scan.load_ig_checkpoint(path, legacy_paths=legacy_paths)
 
 
 def save_checkpoint(path: Path, data: dict[str, Any]) -> None:
@@ -982,6 +974,7 @@ def run_automation(args: argparse.Namespace) -> int:
 
     started_at = time.monotonic()
     cp_path = checkpoint_path_for(args.state_dir, username)
+    legacy_cp_paths = profile_scan.ig_legacy_checkpoint_paths(args.state_dir, username)
     completed_codes: set[str] = set()
     resumed_codes: set[str] = set()
     prev_failed_codes: set[str] = set()
@@ -1070,7 +1063,11 @@ def run_automation(args: argparse.Namespace) -> int:
             resources.enter_context(profile_scan.profile_lock(cp_path))
         if args.fresh and not args.dry_run:
             clear_checkpoint(cp_path)
-        checkpoint = None if args.fresh else load_checkpoint(cp_path)
+        checkpoint = (
+            None
+            if args.fresh
+            else load_checkpoint(cp_path, legacy_paths=legacy_cp_paths)
+        )
         if checkpoint is not None:
             completed_codes = {
                 str(c) for c in checkpoint.get("completed_codes", []) if str(c)
@@ -1089,7 +1086,7 @@ def run_automation(args: argparse.Namespace) -> int:
             new_reels_count = int(checkpoint.get("new_reels_count", 0))
             records = list(checkpoint.get("records", []))
             for record in records:
-                code = extract_reel_code(record.get("url", ""))
+                code = profile_scan.extract_ig_shortcode(record.get("url", ""))
                 if code:
                     previous_results[code] = record
             if previous_results:
@@ -1230,7 +1227,8 @@ def run_automation(args: argparse.Namespace) -> int:
                 log.info("No grid tiles found.")
 
             inventory = profile_scan.LinkInventory(
-                None if args.dry_run else cp_path.with_suffix(".txt")
+                None if args.dry_run else cp_path.with_suffix(".txt"),
+                legacy_paths=tuple(p.with_suffix(".txt") for p in legacy_cp_paths),
             )
 
             def scroll_grid(seen: set[str]) -> list[GridTile]:

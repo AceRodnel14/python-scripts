@@ -84,13 +84,56 @@ def test_x_start_fresh_archives_previous_checkpoint(
         assert twitter_posts_auto.read_checkpoint(path) == checkpoint
         assert [
             backup.read_text(encoding="utf-8")
-            for backup in tmp_path.glob("x_photos_nasa.before-fresh-*.json")
+            for backup in tmp_path.glob("x_posts_nasa.before-fresh-*.json")
         ] == [old_progress]
         checkpoint.media["102"] = None
         checkpoint.save()
 
     with twitter_posts_auto.profile_checkpoint(tmp_path, "nasa") as checkpoint:
         assert checkpoint.media == {"102": None}
+
+
+def test_x_legacy_photos_checkpoint_migrates_and_backs_up_on_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(twitter_auto.ig_auto, "load_dotenv_dict", lambda _path: {})
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader, "DEFAULT_STATE_DIR", tmp_path
+    )
+    legacy = tmp_path / "x_photos_nasa.json"
+    canonical = twitter_posts_auto.checkpoint_path("NASA", tmp_path)
+    assert canonical.name == "x_posts_nasa.json"
+    legacy_payload = json.dumps({"posts": {}, "media": {"100": None}})
+    legacy.write_text(legacy_payload, encoding="utf-8")
+
+    # Launcher sees legacy x_photos_<handle>.json progress as Resume.
+    app = twitter_auto.TwitterAutoApp(tmp_path, initial_url="https://x.com/NASA")
+
+    async def check_banner() -> None:
+        async with app.run_test(size=(100, 40)):
+            assert str(app.query_one("#start", Button).label) == "Resume"
+
+    asyncio.run(check_banner())
+
+    # Resume reads legacy file and saves into canonical x_posts_<handle>.json.
+    with twitter_posts_auto.profile_checkpoint(tmp_path, "NASA") as checkpoint:
+        assert checkpoint.path == canonical
+        assert checkpoint.media == {"100": None}
+        checkpoint.media["101"] = None
+        checkpoint.save()
+    assert canonical.is_file()
+
+    # Fresh run on a profile with only a legacy checkpoint backs up legacy and creates canonical empty file.
+    canonical.unlink()
+    with twitter_posts_auto.profile_checkpoint(
+        tmp_path, "NASA", fresh=True
+    ) as checkpoint:
+        assert checkpoint.media == {}
+        assert canonical.is_file()
+        assert [
+            backup.read_text(encoding="utf-8")
+            for backup in tmp_path.glob("x_posts_nasa.before-fresh-*.json")
+        ] == [legacy_payload]
 
 
 def test_x_pacing_controls_validate_and_pass_overrides(
@@ -1496,7 +1539,7 @@ def test_x_history_checkpoint_and_thread_expansion_deduplicates(
         return [post_201, post_202]
 
     monkeypatch.setattr(worker, "discover_self_thread", fake_discover)
-    inventory = worker.profile_scan.LinkInventory(tmp_path / "x_history_both.txt")
+    inventory = worker.profile_scan.LinkInventory(tmp_path / "x_history.txt")
     progress = worker.RunProgress(worker.HISTORY_URL, tmp_path / "summary.txt")
     args = Namespace(media_type="both", timeout=5, login_timeout=5, max_posts=None)
 
@@ -1514,9 +1557,7 @@ def test_x_history_checkpoint_and_thread_expansion_deduplicates(
     # 101 was already completed in checkpoint -> no thread lookup; 202 expanded -> [201, 202]; duplicate 201 skipped.
     assert discovered_calls == [post_202.url]
     assert [item.url for item in expanded] == [post_101.url, post_201.url, post_202.url]
-    assert (tmp_path / "x_history_both.txt").read_text(
-        encoding="utf-8"
-    ).splitlines() == [
+    assert (tmp_path / "x_history.txt").read_text(encoding="utf-8").splitlines() == [
         post_201.url,
         post_202.url,
     ]

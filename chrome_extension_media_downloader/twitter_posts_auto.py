@@ -17,7 +17,7 @@ import re
 import shutil
 import signal
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -561,6 +561,11 @@ class Checkpoint:
 
 def checkpoint_path(handle: str, state_dir: Path | None = None) -> Path:
     folder = state_dir if state_dir is not None else media_downloader.DEFAULT_STATE_DIR
+    return folder / f"x_posts_{handle.casefold()}.json"
+
+
+def legacy_checkpoint_path(handle: str, state_dir: Path | None = None) -> Path:
+    folder = state_dir if state_dir is not None else media_downloader.DEFAULT_STATE_DIR
     return folder / f"x_photos_{handle.casefold()}.json"
 
 
@@ -623,13 +628,21 @@ def profile_handle(url: str) -> str | None:
     return None
 
 
-def read_checkpoint(path: Path) -> Checkpoint | None:
+def read_checkpoint(
+    path: Path, *, legacy_paths: Sequence[Path] = ()
+) -> Checkpoint | None:
+    source = path
+    if not source.exists():
+        legacy = next((p for p in legacy_paths if p != path and p.exists()), None)
+        if legacy is None:
+            return None
+        source = legacy
     try:
-        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored = json.loads(source.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     except ValueError as err:
-        raise RuntimeError(f"Could not read checkpoint {path}.") from err
+        raise RuntimeError(f"Could not read checkpoint {source}.") from err
     posts = stored.get("posts") if isinstance(stored, dict) else None
     media = stored.get("media", {}) if isinstance(stored, dict) else None
     completed_kinds = (
@@ -650,7 +663,7 @@ def read_checkpoint(path: Path) -> Checkpoint | None:
         )
         for post_id, indexes in posts.items()
     ):
-        raise RuntimeError(f"Invalid checkpoint data in {path}.")
+        raise RuntimeError(f"Invalid checkpoint data in {source}.")
     if not isinstance(media, dict) or any(
         not post_id.isascii()
         or not post_id.isdigit()
@@ -663,7 +676,7 @@ def read_checkpoint(path: Path) -> Checkpoint | None:
         )
         for post_id, indexes in media.items()
     ):
-        raise RuntimeError(f"Invalid media checkpoint data in {path}.")
+        raise RuntimeError(f"Invalid media checkpoint data in {source}.")
     if not isinstance(completed_kinds, dict) or any(
         not key.isascii()
         or not key.isdigit()
@@ -671,19 +684,23 @@ def read_checkpoint(path: Path) -> Checkpoint | None:
         or any(kind not in ("photo", "video") for kind in kinds)
         for key, kinds in completed_kinds.items()
     ):
-        raise RuntimeError(f"Invalid media types in {path}.")
+        raise RuntimeError(f"Invalid media types in {source}.")
     expected = stored.get("expected", {})
     if not isinstance(expected, dict) or any(
         not key.isascii() or not key.isdigit() or type(count) is not int or count < 1
         for key, count in expected.items()
     ):
-        raise RuntimeError(f"Invalid expected media counts in {path}.")
+        raise RuntimeError(f"Invalid expected media counts in {source}.")
     return Checkpoint(path, posts, media, completed_kinds, expected)
 
 
 @contextmanager
 def checkpoint_session(
-    path: Path, label: str, *, fresh: bool = False
+    path: Path,
+    label: str,
+    *,
+    fresh: bool = False,
+    legacy_paths: Sequence[Path] = (),
 ) -> Iterator[Checkpoint]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_suffix(".lock").open("a", encoding="utf-8") as lock:
@@ -691,13 +708,18 @@ def checkpoint_session(
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as err:
             raise RuntimeError(f"A download is already running for {label}.") from err
-        previous = None if fresh else read_checkpoint(path)
+        previous = None if fresh else read_checkpoint(path, legacy_paths=legacy_paths)
         checkpoint = previous or Checkpoint(path, {})
-        if fresh and path.exists():
+        existing_source = (
+            path
+            if path.exists()
+            else next((p for p in legacy_paths if p != path and p.exists()), None)
+        )
+        if fresh and existing_source is not None:
             backup = path.with_name(
                 f"{path.stem}.before-fresh-{time.time_ns()}{path.suffix}"
             )
-            with path.open("rb") as existing, backup.open("xb") as archived:
+            with existing_source.open("rb") as existing, backup.open("xb") as archived:
                 shutil.copyfileobj(existing, archived)
             logging.info("Saved previous progress to %s", backup)
             checkpoint.save()
@@ -709,7 +731,10 @@ def profile_checkpoint(
     state_dir: Path, handle: str, *, fresh: bool = False
 ) -> Iterator[Checkpoint]:
     with checkpoint_session(
-        checkpoint_path(handle, state_dir), f"@{handle}", fresh=fresh
+        checkpoint_path(handle, state_dir),
+        f"@{handle}",
+        fresh=fresh,
+        legacy_paths=(legacy_checkpoint_path(handle, state_dir),),
     ) as checkpoint:
         yield checkpoint
 
@@ -2134,8 +2159,13 @@ def run(
                 logging.info("History progress: %s", checkpoint.path)
                 thread_label = ", thread" if getattr(args, "thread", False) else ""
                 progress.scope = f"history, {args.media_type}, as-you-go{thread_label}"
-                inv_path = args.state_dir / f"x_history_{args.media_type}.txt"
-                inventory = profile_scan.LinkInventory(inv_path)
+                inv_path = args.state_dir / "x_history.txt"
+                legacy_inv = sorted(
+                    p for p in args.state_dir.glob("x_history_*.txt") if p != inv_path
+                )
+                inventory = profile_scan.LinkInventory(
+                    inv_path, legacy_paths=legacy_inv
+                )
                 logging.info("Link inventory: %s", inv_path)
 
                 def history_discovered() -> Iterator[PostTarget]:
@@ -2181,11 +2211,16 @@ def run(
                 progress.scope = (
                     f"search, {args.media_type}, {args.scan_mode}{thread_label}"
                 )
-                inv_path = (
-                    args.state_dir
-                    / f"x_search_{search_key(query)}_{args.media_type}.txt"
+                key = search_key(query)
+                inv_path = args.state_dir / f"x_search_{key}.txt"
+                legacy_inv = sorted(
+                    p
+                    for p in args.state_dir.glob(f"x_search_{key}_*.txt")
+                    if p != inv_path
                 )
-                inventory = profile_scan.LinkInventory(inv_path)
+                inventory = profile_scan.LinkInventory(
+                    inv_path, legacy_paths=legacy_inv
+                )
                 logging.info("Link inventory: %s", inv_path)
 
                 def search_discovered() -> Iterator[PostTarget]:
@@ -2299,18 +2334,18 @@ def run(
             logging.info("Profile progress: %s", checkpoint.path)
             progress.scope = f"{args.scan_source}, {args.media_type}, {args.scan_mode}"
             posts = profile_posts(timeline, handle, args, pause_requested, progress)
-            inventories: dict[str, profile_scan.LinkInventory] = {}
+            inv_path = args.state_dir / f"x_posts_{handle.casefold()}.txt"
+            legacy_inv = sorted(
+                p
+                for p in args.state_dir.glob(f"x_{handle.casefold()}_*.txt")
+                if p != inv_path
+            )
+            inventory = profile_scan.LinkInventory(inv_path, legacy_paths=legacy_inv)
+            logging.info("Link inventory: %s", inv_path)
 
             def discovered() -> Iterator[PostTarget]:
                 for item in posts:
-                    scope = f"{args.scan_source}_{item.kind or 'both'}"
-                    if args.scan_source == "posts" and args.include_reposts:
-                        scope += "_with_reposts"
-                    if scope not in inventories:
-                        path = args.state_dir / f"x_{handle.casefold()}_{scope}.txt"
-                        inventories[scope] = profile_scan.LinkInventory(path)
-                        logging.info("Link inventory: %s", path)
-                    inventories[scope].remember([item.url])
+                    inventory.remember([item.url])
                     yield item
 
             queue: Iterator[PostTarget] = profile_scan.sequence(

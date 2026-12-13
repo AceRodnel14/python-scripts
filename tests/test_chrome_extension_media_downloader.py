@@ -310,6 +310,293 @@ def test_pause_and_resume_story_idempotent_and_fallback(
     assert events == ["click:Pause", "click:Play", "space"]
 
 
+def test_wait_for_story_advance_with_recovery_tries_next_before_stuck(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, float | None]] = []
+    outcomes = iter(
+        [
+            ("timeout", "https://www.instagram.com/stories/u/1/"),
+            ("next", "https://www.instagram.com/stories/u/2/"),
+        ]
+    )
+
+    def fake_wait(
+        _page: Any,
+        _cur: str,
+        _fp: tuple[str, str],
+        _ret: str | None,
+        *,
+        timeout_s: float,
+    ) -> tuple[str, str]:
+        events.append(("wait", timeout_s))
+        return next(outcomes)
+
+    monkeypatch.setattr(ig_stories_auto, "wait_for_story_advance", fake_wait)
+    monkeypatch.setattr(
+        ig_stories_auto,
+        "advance_to_next_story",
+        lambda _p: events.append(("advance", None)),
+    )
+
+    outcome, next_url, recovered = ig_stories_auto.wait_for_story_advance_with_recovery(
+        object(),
+        "https://www.instagram.com/stories/u/1/",
+        ("ts1", "src1"),
+        "https://www.instagram.com/",
+        stuck_timeout_s=300.0,
+    )
+    assert outcome == "next"
+    assert next_url == "https://www.instagram.com/stories/u/2/"
+    assert recovered is True
+    assert events == [("wait", 300.0), ("advance", None), ("wait", 3.0)]
+
+    # Still timed out after Next/ArrowRight + 3s -> confirmed stuck
+    stuck_events: list[tuple[str, float | None]] = []
+
+    def fake_stuck_wait(
+        _page: Any,
+        _cur: str,
+        _fp: tuple[str, str],
+        _ret: str | None,
+        *,
+        timeout_s: float,
+    ) -> tuple[str, str]:
+        stuck_events.append(("wait", timeout_s))
+        return "timeout", "https://www.instagram.com/stories/u/1/"
+
+    monkeypatch.setattr(ig_stories_auto, "wait_for_story_advance", fake_stuck_wait)
+    monkeypatch.setattr(
+        ig_stories_auto,
+        "advance_to_next_story",
+        lambda _p: stuck_events.append(("advance", None)),
+    )
+    outcome2, _, recovered2 = ig_stories_auto.wait_for_story_advance_with_recovery(
+        object(),
+        "https://www.instagram.com/stories/u/1/",
+        ("ts1", "src1"),
+        "https://www.instagram.com/",
+        stuck_timeout_s=300.0,
+    )
+    assert outcome2 == "timeout"
+    assert recovered2 is False
+    assert stuck_events == [("wait", 300.0), ("advance", None), ("wait", 3.0)]
+
+
+def test_pause_story_on_entry_catches_unknown_mount_and_autoplay_flip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakePage:
+        url = "https://www.instagram.com/stories/u/1/"
+
+    # Case 1: Controls mount after brief 'unknown', then pause_story is called.
+    states1 = iter(["unknown", "unknown", "playing"])
+    paused_calls: list[str] = []
+    monkeypatch.setattr(
+        ig_stories_auto, "read_story_playback_state", lambda _p: next(states1)
+    )
+    monkeypatch.setattr(
+        ig_stories_auto,
+        "pause_story",
+        lambda _p: paused_calls.append("pause") or True,
+    )
+    monkeypatch.setattr(ig_stories_auto.time, "sleep", lambda _s: None)
+    assert (
+        ig_stories_auto.pause_story_on_entry(
+            FakePage(), controls_wait_s=1.0, recheck_s=0.1, poll_s=0.01
+        )
+        is True
+    )
+    assert paused_calls == ["pause"]
+
+    # Case 2: Initially 'paused' (stale Play icon after ArrowRight), flips to 'playing'
+    # during recheck_s -> pauses again immediately.
+    states2 = iter(["paused", "playing"])
+    paused_calls.clear()
+    monkeypatch.setattr(
+        ig_stories_auto, "read_story_playback_state", lambda _p: next(states2)
+    )
+    assert (
+        ig_stories_auto.pause_story_on_entry(
+            FakePage(), controls_wait_s=1.0, recheck_s=0.25, poll_s=0.01
+        )
+        is True
+    )
+    assert paused_calls == ["pause"]
+
+    # Case 3: Stays 'paused' after recheck -> no extra pause click needed.
+    states3 = iter(["paused", "paused"])
+    paused_calls.clear()
+    monkeypatch.setattr(
+        ig_stories_auto, "read_story_playback_state", lambda _p: next(states3)
+    )
+    assert (
+        ig_stories_auto.pause_story_on_entry(
+            FakePage(), controls_wait_s=1.0, recheck_s=0.25, poll_s=0.01
+        )
+        is True
+    )
+    assert paused_calls == []
+
+
+def test_wait_for_story_advance_throttles_dom_fingerprint_while_polling_url_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakePage:
+        def __init__(self) -> None:
+            self.ticks = 0
+
+        @property
+        def url(self) -> str:
+            self.ticks += 1
+            if self.ticks >= 3:
+                return "https://www.instagram.com/stories/u/2/"
+            return "https://www.instagram.com/stories/u/1/"
+
+    fp_calls = 0
+
+    def fake_fp(_page: Any) -> tuple[str, str]:
+        nonlocal fp_calls
+        fp_calls += 1
+        return ("ts1", "src1")
+
+    monkeypatch.setattr(ig_stories_auto, "read_story_fingerprint", fake_fp)
+    outcome, next_url = ig_stories_auto.wait_for_story_advance(
+        FakePage(),
+        current_url="https://www.instagram.com/stories/u/1/",
+        prev_fingerprint=("ts1", "src1"),
+        return_url_norm="https://www.instagram.com/",
+        timeout_s=2.0,
+        poll_s=0.05,
+        fingerprint_poll_s=0.35,
+    )
+    assert outcome == "next"
+    assert next_url == "https://www.instagram.com/stories/u/2/"
+    # 3 URL ticks happened in ~0.10s, so DOM fingerprint was only read once.
+    assert fp_calls == 1
+
+
+def test_pause_story_never_toggles_space_when_unknown_or_already_paused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(
+        ig_stories_auto, "press_space", lambda _p: events.append("space")
+    )
+    monkeypatch.setattr(
+        ig_stories_auto,
+        "_click_visible_svg_control",
+        lambda _p, lbl: events.append(f"click:{lbl}") or False,
+    )
+    monkeypatch.setattr(
+        ig_stories_auto,
+        "_click_visible_svg_control_js",
+        lambda _p, lbl: events.append(f"js:{lbl}") or False,
+    )
+
+    # Unknown playback state: must not blindly press Space.
+    monkeypatch.setattr(
+        ig_stories_auto, "read_story_playback_state", lambda _p: "unknown"
+    )
+    assert ig_stories_auto.pause_story(object()) is False
+    assert ig_stories_auto.resume_story(object()) is False
+    assert events == []
+
+    # Click succeeds late (becomes 'paused' on recheck): must NOT fall through to Space!
+    states = iter(["playing", "paused"])
+    monkeypatch.setattr(
+        ig_stories_auto, "read_story_playback_state", lambda _p: next(states)
+    )
+    monkeypatch.setattr(
+        ig_stories_auto, "_wait_for_playback_state", lambda _p, _exp, **_kw: False
+    )
+    assert ig_stories_auto.pause_story(object()) is True
+    assert events == ["click:Pause"]
+
+
+def test_settle_while_paused_repauses_autoplay_and_wait_exits_on_closed_tab(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakePage:
+        url = "https://www.instagram.com/stories/u/1/"
+
+        def __init__(self, closed: bool = False) -> None:
+            self._closed = closed
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+    # Auto-play happens mid-settle -> pause_story is called; Play button stays untouched otherwise.
+    states = iter(["paused", "playing", "paused"])
+    pause_calls: list[str] = []
+    monkeypatch.setattr(
+        ig_stories_auto, "read_story_playback_state", lambda _p: next(states, "paused")
+    )
+    monkeypatch.setattr(
+        ig_stories_auto, "pause_story", lambda _p: pause_calls.append("pause") or True
+    )
+    assert (
+        ig_stories_auto.settle_while_paused(
+            FakePage(),
+            "https://www.instagram.com/stories/u/1/",
+            duration_s=0.05,
+            poll_s=0.02,
+        )
+        is True
+    )
+    assert pause_calls == ["pause"]
+
+    # Closed Chrome tab raises immediately instead of waiting until stuck_timeout.
+    with pytest.raises(RuntimeError, match="closed"):
+        ig_stories_auto.wait_for_story_advance(
+            FakePage(closed=True),
+            current_url="https://www.instagram.com/stories/u/1/",
+            prev_fingerprint=("ts1", "src1"),
+            return_url_norm="https://www.instagram.com/",
+            timeout_s=300.0,
+        )
+
+
+def test_wait_for_download_complete_keeps_story_paused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakePage:
+        url = "https://www.instagram.com/stories/u/1/"
+
+    toasts = iter(
+        [
+            ig_stories_auto.ToastState("progress", "Downloading 1 file..."),
+            ig_stories_auto.ToastState("progress", "Downloading 1 file..."),
+            ig_stories_auto.ToastState("date_set", "Saved file. Date set."),
+        ]
+    )
+    # Tick 1: Play button shown (paused) -> untouched; Tick 2: Pause button shown (playing) -> pause_story called.
+    playback = iter(["paused", "playing"])
+    pause_calls: list[str] = []
+
+    monkeypatch.setattr(ig_stories_auto, "read_toast", lambda _p: next(toasts))
+    monkeypatch.setattr(
+        ig_stories_auto,
+        "read_story_playback_state",
+        lambda _p: next(playback, "paused"),
+    )
+    monkeypatch.setattr(
+        ig_stories_auto, "pause_story", lambda _p: pause_calls.append("pause") or True
+    )
+    monkeypatch.setattr(ig_stories_auto.time, "sleep", lambda _s: None)
+
+    toast, expected = ig_stories_auto.wait_for_download_complete(
+        FakePage(),
+        prev_toast_text="",
+        timeout_s=5.0,
+        poll_s=0.01,
+        keep_paused=True,
+    )
+    assert toast is not None and toast.kind == "date_set"
+    assert expected == 1
+    assert pause_calls == ["pause"]
+
+
 @pytest.mark.parametrize("module", [ig_posts_auto, ig_reels_auto])
 def test_checkpoint_save_load_and_clear(tmp_path: Path, module: Any) -> None:
     cp_path = module.checkpoint_path_for(tmp_path, "Example.User")
@@ -1318,17 +1605,95 @@ def test_ig_saved_collection_url_detection_normalization_and_checkpoints(
     assert ig_posts_auto.normalize_profile_url(all_posts_url) == all_posts_url
     assert ig_posts_auto.normalize_profile_url(named_url) == named_url
 
-    # Per-collection checkpoints do not collide with profile posts or each other.
+    # Per-folder saved checkpoints use ig_saved_<folder>, and profile posts/reels share ig_posts_<user>.
     cp_profile = ig_posts_auto.checkpoint_path_for(tmp_path, "demo_user")
+    cp_reels = ig_reels_auto.checkpoint_path_for(tmp_path, "demo_user")
     cp_all = ig_posts_auto.checkpoint_path_for(
         tmp_path, "demo_user", saved_key="all-posts"
     )
     cp_named = ig_posts_auto.checkpoint_path_for(
         tmp_path, "demo_user", saved_key="my-list/123456789"
     )
-    assert cp_profile.name == "posts_demo_user.json"
-    assert cp_all.name == "saved_demo_user_all-posts.json"
-    assert cp_named.name == "saved_demo_user_my-list_123456789.json"
+    cp_emoji = ig_posts_auto.checkpoint_path_for(
+        tmp_path, "demo_user", saved_key="🎉/123456789"
+    )
+    assert cp_profile.name == "ig_posts_demo_user.json"
+    assert cp_reels == cp_profile
+    assert cp_all.name == "ig_saved_all-posts.json"
+    assert cp_named.name == "ig_saved_my-list.json"
+    assert cp_emoji.name == "ig_saved_123456789.json"
+
+    # Legacy saved_<user>_<key>.json is loaded as fallback until ig_saved_<folder>.json exists.
+    legacy_all = tmp_path / "saved_demo_user_all-posts.json"
+    ig_posts_auto.save_checkpoint(
+        legacy_all,
+        {
+            "version": 2,
+            "kind": "saved",
+            "username": "demo_user",
+            "url": all_posts_url,
+            "status": "paused",
+            "completed_codes": ["LEGACY1"],
+            "failed_codes": [],
+        },
+    )
+    loaded_legacy_all = ig_auto.inspect_checkpoint(
+        "posts", all_posts_url, state_dir=tmp_path
+    )
+    assert loaded_legacy_all is not None
+    assert loaded_legacy_all["completed_codes"] == ["LEGACY1"]
+    legacy_all.unlink()
+
+    # Legacy posts_<user>.json and reels_<user>.json merge cleanly into shared profile state.
+    ig_posts_auto.save_checkpoint(
+        tmp_path / "posts_demo_user.json",
+        {
+            "version": 2,
+            "kind": "posts",
+            "username": "demo_user",
+            "url": "https://www.instagram.com/demo_user/",
+            "status": "completed",
+            "completed_codes": ["P1", "R1"],
+            "failed_codes": ["R2"],
+            "records": [
+                {"url": "https://www.instagram.com/p/P1/", "saved": 2, "expected": 2},
+                {
+                    "url": "https://www.instagram.com/reel/R1/",
+                    "saved": 1,
+                    "expected": 1,
+                },
+            ],
+        },
+    )
+    ig_reels_auto.save_checkpoint(
+        tmp_path / "reels_demo_user.json",
+        {
+            "version": 2,
+            "kind": "reels",
+            "username": "demo_user",
+            "url": "https://www.instagram.com/demo_user/reels/",
+            "status": "paused",
+            "completed_codes": ["R1", "R2"],
+            "failed_codes": ["R3"],
+            "records": [
+                {
+                    "url": "https://www.instagram.com/reel/R2/",
+                    "saved": 1,
+                    "expected": 1,
+                },
+            ],
+        },
+    )
+    merged_posts = ig_auto.inspect_checkpoint(
+        "posts", "https://www.instagram.com/demo_user/", state_dir=tmp_path
+    )
+    merged_reels = ig_auto.inspect_checkpoint(
+        "reels", "https://www.instagram.com/demo_user/reels/", state_dir=tmp_path
+    )
+    assert merged_posts is not None and merged_reels is not None
+    assert merged_posts["completed_codes"] == ["P1", "R1", "R2"]
+    assert merged_posts["failed_codes"] == ["R3"]
+    assert merged_reels["completed_codes"] == ["P1", "R1", "R2"]
 
     # ig_auto URL detection & checkpoint banner
     det_all = ig_auto.detect_url_actions(all_posts_url)

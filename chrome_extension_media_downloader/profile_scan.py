@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import logging
 import os
 import re
 import stat
 import tempfile
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 if TYPE_CHECKING:
     from playwright.sync_api import BrowserContext, Page
@@ -31,6 +32,11 @@ PACING_ENV_SUFFIXES: tuple[tuple[str, str], ...] = (
     ("delay_max", "DELAY_MAX"),
 )
 _DOTENV_ASSIGN_RE = re.compile(r"^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_IG_SHORTCODE_RE = re.compile(r"/(?:[^/]+/)?(?:p|reels?)/([^/?#]+)")
+_X_STATUS_RE = re.compile(r"/[^/]+/status/(\d+)(?:/|$)")
+_X_INVENTORY_HOSTS = frozenset(
+    {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
+)
 
 
 def parse_env_int(env: Mapping[str, str], key: str, default: int | None) -> int | None:
@@ -149,6 +155,171 @@ def add_scan_mode(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def extract_ig_shortcode(url: str) -> str | None:
+    """Return the Instagram post or reel shortcode from a URL or path."""
+    match = _IG_SHORTCODE_RE.search(url or "")
+    return match[1] if match else None
+
+
+def permalink_key(url: str) -> str:
+    """Return a canonical deduplication key for a post/reel permalink."""
+    cleaned = url.strip()
+    if not cleaned:
+        return ""
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    if host in {"instagram.com", "www.instagram.com"}:
+        if code := extract_ig_shortcode(parsed.path):
+            return f"ig:{code}"
+    elif host in _X_INVENTORY_HOSTS:
+        if match := _X_STATUS_RE.match(parsed.path):
+            return f"x:{match[1]}"
+    return cleaned
+
+
+def _safe_ig_segment(value: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]", "_", value.lower())
+
+
+def ig_saved_folder_slug(saved_key: str) -> str:
+    """Return a filesystem-safe folder slug for an IG /<user>/saved/<folder>/... key."""
+    parts = [p for p in saved_key.split("/") if p]
+    if parts:
+        decoded = unquote(parts[0])
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", decoded.lower()).strip("_")
+        if slug:
+            return slug
+    fallback = re.sub(r"[^a-zA-Z0-9._-]+", "_", unquote(saved_key).lower()).strip("_")
+    return fallback or "saved"
+
+
+def ig_checkpoint_path(
+    state_dir: Path, username: str, saved_key: str | None = None
+) -> Path:
+    """Return the canonical IG checkpoint path for a profile or saved folder."""
+    if saved_key:
+        return state_dir / f"ig_saved_{ig_saved_folder_slug(saved_key)}.json"
+    return state_dir / f"ig_posts_{_safe_ig_segment(username)}.json"
+
+
+def ig_legacy_checkpoint_paths(
+    state_dir: Path, username: str, saved_key: str | None = None
+) -> tuple[Path, ...]:
+    """Return legacy IG checkpoint paths to fall back to when migrating state."""
+    safe_user = _safe_ig_segment(username)
+    if saved_key:
+        safe_saved = _safe_ig_segment(saved_key)
+        return (state_dir / f"saved_{safe_user}_{safe_saved}.json",)
+    return (
+        state_dir / f"posts_{safe_user}.json",
+        state_dir / f"reels_{safe_user}.json",
+    )
+
+
+def merge_ig_checkpoints(checkpoints: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Merge one or more repaired IG checkpoint dicts into a single unified dict."""
+    repaired = [repair_legacy_checkpoint(dict(cp)) for cp in checkpoints]
+    if len(repaired) == 1:
+        return repaired[0]
+
+    completed: set[str] = set()
+    failed: set[str] = set()
+    records: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    errors: list[str] = []
+    mismatches: list[str] = []
+    resumed_history: list[dict[str, Any]] = []
+    rows_completed = 0
+    total_saved_media = 0
+    total_expected_media = 0
+    new_posts_count = 0
+    new_reels_count = 0
+    updated_at = ""
+    statuses: list[str] = []
+
+    for cp in repaired:
+        completed.update(str(c) for c in cp.get("completed_codes", []) if str(c))
+        failed.update(str(c) for c in cp.get("failed_codes", []) if str(c))
+        records.extend(cp.get("records", []))
+        warnings.extend(cp.get("warnings", []))
+        errors.extend(cp.get("errors", []))
+        mismatches.extend(cp.get("mismatches", []))
+        resumed_history.extend(cp.get("resumed_history", []))
+        rows_completed += int(cp.get("rows_completed", 0))
+        total_saved_media += int(cp.get("total_saved_media", 0))
+        total_expected_media += int(cp.get("total_expected_media", 0))
+        new_posts_count += int(cp.get("new_posts_count", 0))
+        new_reels_count += int(cp.get("new_reels_count", 0))
+        cp_updated = str(cp.get("updated_at", ""))
+        if cp_updated > updated_at:
+            updated_at = cp_updated
+        if cp_status := cp.get("status"):
+            statuses.append(str(cp_status))
+
+    failed -= completed
+    if "paused" in statuses:
+        status = "paused"
+    elif "interrupted" in statuses:
+        status = "interrupted"
+    elif "error" in statuses or failed:
+        status = "completed_with_issues"
+    else:
+        status = statuses[-1] if statuses else "completed"
+
+    base = repaired[0]
+    return {
+        "version": 2,
+        "kind": base.get("kind", "posts"),
+        "username": base.get("username", ""),
+        "url": base.get("url", ""),
+        "status": status,
+        "updated_at": updated_at,
+        "completed_codes": sorted(completed),
+        "failed_codes": sorted(failed),
+        "rows_completed": rows_completed,
+        "saved_posts": len(completed),
+        "saved_reels": len(completed),
+        "total_saved_media": total_saved_media,
+        "total_expected_media": total_expected_media,
+        "new_posts_count": new_posts_count,
+        "new_reels_count": new_reels_count,
+        "warnings": warnings,
+        "errors": errors,
+        "mismatches": mismatches,
+        "records": records,
+        "resumed_history": resumed_history,
+    }
+
+
+def _read_single_ig_checkpoint(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        logging.warning("Could not read checkpoint %s; starting fresh.", path)
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("completed_codes"), list):
+        return None
+    return repair_legacy_checkpoint(data)
+
+
+def load_ig_checkpoint(
+    path: Path, *, legacy_paths: Sequence[Path] = ()
+) -> dict[str, Any] | None:
+    """Load an IG checkpoint JSON, falling back to merged legacy files if absent."""
+    if path.is_file():
+        return _read_single_ig_checkpoint(path)
+    legacy_loaded = [
+        cp
+        for legacy in legacy_paths
+        if legacy != path and (cp := _read_single_ig_checkpoint(legacy)) is not None
+    ]
+    if not legacy_loaded:
+        return None
+    return merge_ig_checkpoints(legacy_loaded)
+
+
 def repair_legacy_checkpoint(data: dict[str, Any]) -> dict[str, Any]:
     """Reopen items that the original IG checkpoint counted despite a partial save."""
     if data.get("version", 1) == 1:
@@ -232,22 +403,77 @@ class ProfileTabs:
 class LinkInventory:
     """Append newly discovered permalinks once, including unfinished downloads."""
 
-    def __init__(self, path: Path | None) -> None:
+    def __init__(
+        self,
+        path: Path | None,
+        *,
+        legacy_paths: Sequence[Path] = (),
+        key_fn: Callable[[str], str] = permalink_key,
+    ) -> None:
         self.path = path
+        self._key_fn = key_fn
+        self.urls: set[str] = set()
+        self._keys: set[str] = set()
+
+        raw_lines: list[str] = []
+        source_exists = False
+        if path is not None and path.is_file():
+            raw_lines = path.read_text(encoding="utf-8").splitlines()
+            source_exists = True
+        elif legacy_paths:
+            for legacy in legacy_paths:
+                if legacy != path and legacy.is_file():
+                    raw_lines.extend(legacy.read_text(encoding="utf-8").splitlines())
+
+        compacted: list[str] = []
+        for raw in raw_lines:
+            cleaned = raw.strip()
+            if not cleaned:
+                continue
+            key = self._key_fn(cleaned)
+            if key in self._keys:
+                continue
+            self._keys.add(key)
+            self.urls.add(cleaned)
+            compacted.append(cleaned)
+
+        if path is not None and (
+            (source_exists and compacted != raw_lines)
+            or (not source_exists and compacted)
+        ):
+            self._write_atomic(path, compacted)
+
+    @staticmethod
+    def _write_atomic(path: Path, lines: list[str]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+        )
+        tmp_path = Path(tmp_name)
         try:
-            self.urls = (
-                set(path.read_text(encoding="utf-8").splitlines()) if path else set()
-            )
-        except FileNotFoundError:
-            self.urls = set()
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.writelines(line + "\n" for line in lines)
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def remember(self, urls: list[str]) -> None:
-        new = [url for url in dict.fromkeys(urls) if url not in self.urls]
+        new: list[str] = []
+        for raw in urls:
+            cleaned = raw.strip()
+            if not cleaned:
+                continue
+            key = self._key_fn(cleaned)
+            if key in self._keys:
+                continue
+            self._keys.add(key)
+            self.urls.add(cleaned)
+            new.append(cleaned)
         if new and self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as stream:
                 stream.writelines(url + "\n" for url in new)
-        self.urls.update(new)
 
 
 @dataclass(frozen=True)

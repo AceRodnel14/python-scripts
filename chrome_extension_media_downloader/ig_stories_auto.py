@@ -10,17 +10,21 @@ Flow:
 2. Open https://www.instagram.com/ and click the first unseen story (or the very
    first story with --include-seen).
 3. For each story slide:
+   - Pause playback immediately once the story URL opens/changes (re-checking briefly
+     for Instagram's post-transition auto-play flip) so short stories (<= 2s) do not
+     auto-advance while the header and extension settle.
    - Skip ads (slides with an 'Ad'/'Sponsored' label in the synced story header).
-   - Pause playback idempotently via the Pause button (fallback: Space) and wait 2s
-     for the slide media and extension button to settle.
-   - Click the Media Downloader story button (.md-download-btn[data-md-kind="story"]).
-   - Wait for the extension toast confirming the file was saved and date set.
+   - Wait for the pre-download settle window (2s total while paused), click the Media
+     Downloader story button (.md-download-btn[data-md-kind="story"]), and wait for
+     the extension toast confirming the file was saved and date set.
    - Resume playback via the Play button (fallback: Space).
-   - Wait for the story to advance (URL or slide fingerprint) or return to instagram.com.
+   - Wait for the story to advance (fast URL polling + slide fingerprint) or return to
+     instagram.com.
 4. Notify Discord via webhook (DISCORD_WEBHOOK_URL env var or --webhook-url):
    - When returned to instagram.com: all available stories downloaded.
-   - If stuck on the same URL (or download) for --stuck-timeout seconds (default 300s):
-     alert to check manually and exit non-zero.
+   - If the story has not advanced after --stuck-timeout seconds (default 300s), press
+     Next/ArrowRight and wait 3s; if it is still on the same story (or if waiting for a
+     download toast times out), alert to check manually and exit non-zero.
 """
 
 from __future__ import annotations
@@ -76,6 +80,9 @@ VIEW_STORY_SELECTOR = (
 )
 TOAST_Z_INDEX = "2147483000"
 PRE_DOWNLOAD_SETTLE_SECONDS = 2.0
+STUCK_RECOVERY_WAIT_SECONDS = 3.0
+TRANSITION_PAUSE_RECHECK_SECONDS = 0.25
+CONTROLS_READY_WAIT_SECONDS = 1.5
 
 LOGIN_RE = re.compile(r"/(accounts/login|challenge|login)\b", re.IGNORECASE)
 PAGE_ERROR_PATTERNS = (
@@ -587,18 +594,38 @@ def press_space(page: Any) -> None:
 
 
 def read_story_playback_state(page: Any) -> str:
-    """Return 'playing', 'paused', or 'unknown' based on the visible story control icon."""
+    """Return 'playing', 'paused', or 'unknown' based on the active story card's control icon.
+
+    A visible 'Play' icon means the story is currently paused; a visible 'Pause' icon
+    means the story is currently playing. Prefers controls inside the active story card
+    bounds before falling back to any visible control on the page.
+    """
     from playwright.sync_api import Error as PlaywrightError
 
     try:
         state = page.evaluate(
             """() => {
+                const card = ("""
+            + STORY_CARD_BOUNDS_JS
+            + """)();
                 const isVisible = (el) => {
                     const r = el.getBoundingClientRect();
                     return r.width > 0 && r.height > 0;
                 };
-                const hasPlay = [...document.querySelectorAll('svg[aria-label="Play"]')].some(isVisible);
-                const hasPause = [...document.querySelectorAll('svg[aria-label="Pause"]')].some(isVisible);
+                const inCard = (el) => {
+                    const r = el.getBoundingClientRect();
+                    if (!(r.width > 0 && r.height > 0)) return false;
+                    const cx = r.left + r.width / 2;
+                    return cx >= card.left && cx <= card.right;
+                };
+                const plays = [...document.querySelectorAll('svg[aria-label="Play"]')];
+                const pauses = [...document.querySelectorAll('svg[aria-label="Pause"]')];
+                let hasPlay = plays.some(inCard);
+                let hasPause = pauses.some(inCard);
+                if (!hasPlay && !hasPause) {
+                    hasPlay = plays.some(isVisible);
+                    hasPause = pauses.some(isVisible);
+                }
                 if (hasPlay && !hasPause) return "paused";
                 if (hasPause && !hasPlay) return "playing";
                 if (hasPlay) return "paused";
@@ -637,15 +664,23 @@ def _click_visible_svg_control_js(page: Any, aria_label: str) -> bool:
         return bool(
             page.evaluate(
                 """(label) => {
-                    for (const el of document.querySelectorAll(`svg[aria-label="${label}"]`)) {
+                    const card = ("""
+                + STORY_CARD_BOUNDS_JS
+                + """)();
+                    const els = [...document.querySelectorAll(`svg[aria-label="${label}"]`)];
+                    const visible = els.filter((el) => {
                         const r = el.getBoundingClientRect();
-                        if (r.width > 0 && r.height > 0) {
-                            const target = el.closest('[role="button"], button') || el;
-                            target.click();
-                            return true;
-                        }
-                    }
-                    return false;
+                        return r.width > 0 && r.height > 0;
+                    });
+                    const preferred = visible.find((el) => {
+                        const r = el.getBoundingClientRect();
+                        const cx = r.left + r.width / 2;
+                        return cx >= card.left && cx <= card.right;
+                    }) || visible[0];
+                    if (!preferred) return false;
+                    const target = preferred.closest('[role="button"], button') || preferred;
+                    target.click();
+                    return true;
                 }""",
                 aria_label,
             )
@@ -656,7 +691,7 @@ def _click_visible_svg_control_js(page: Any, aria_label: str) -> bool:
 
 
 def _wait_for_playback_state(
-    page: Any, expected: str, timeout_s: float = 0.8, poll_s: float = 0.1
+    page: Any, expected: str, timeout_s: float = 0.8, poll_s: float = 0.05
 ) -> bool:
     """Poll briefly until the story playback state matches expected."""
     deadline = time.monotonic() + timeout_s
@@ -668,37 +703,127 @@ def _wait_for_playback_state(
 
 
 def pause_story(page: Any) -> bool:
-    """Pause the current story idempotently via Pause button (fallback: Space)."""
-    if read_story_playback_state(page) == "paused":
+    """Pause the current story idempotently via Pause button (fallback: Space).
+
+    Verifies the Play button is not already shown (paused) before every click or
+    Space fallback so a paused story is never accidentally toggled back to playing.
+    """
+    state = read_story_playback_state(page)
+    if state == "paused":
         return True
+    if state != "playing":
+        return False
     if _click_visible_svg_control(page, "Pause") and _wait_for_playback_state(
         page, "paused"
     ):
         return True
-    press_space(page)
-    if _wait_for_playback_state(page, "paused"):
+    if read_story_playback_state(page) == "paused":
         return True
     if _click_visible_svg_control_js(page, "Pause") and _wait_for_playback_state(
         page, "paused"
     ):
         return True
+    if read_story_playback_state(page) != "playing":
+        return read_story_playback_state(page) == "paused"
+    press_space(page)
+    if _wait_for_playback_state(page, "paused"):
+        return True
     return read_story_playback_state(page) == "paused"
 
 
-def resume_story(page: Any) -> bool:
-    """Resume the current story idempotently via Play button (fallback: Space)."""
+def settle_while_paused(
+    page: Any,
+    current_url: str,
+    duration_s: float,
+    poll_s: float = 0.2,
+) -> bool:
+    """Wait duration_s before downloading, keeping the story paused if it auto-plays.
+
+    Returns True if still on current_url, or False if the story URL changed / exited.
+    """
+    current_norm = normalize_url(current_url)
+    deadline = time.monotonic() + max(0.0, duration_s)
+    while True:
+        if getattr(page, "is_closed", lambda: False)():
+            raise RuntimeError("Chrome story tab was closed.")
+        now_url = page.url
+        if classify_url(now_url) != "story" or normalize_url(now_url) != current_norm:
+            return False
+        state = read_story_playback_state(page)
+        if state == "playing":
+            log.debug("Story resumed during settle wait; pausing again")
+            pause_story(page)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_s, remaining))
+    # Final check right before downloading: only click Pause if currently playing.
     if read_story_playback_state(page) == "playing":
+        pause_story(page)
+    return classify_url(page.url) == "story" and normalize_url(page.url) == current_norm
+
+
+def pause_story_on_entry(
+    page: Any,
+    *,
+    controls_wait_s: float = CONTROLS_READY_WAIT_SECONDS,
+    recheck_s: float = TRANSITION_PAUSE_RECHECK_SECONDS,
+    poll_s: float = 0.05,
+) -> bool:
+    """Pause immediately when entering a story slide, guarding against transition flips.
+
+    If playback controls have not mounted yet (e.g. opening the first story from the
+    tray), waits briefly until either Play or Pause appears. If the slide initially
+    reports 'paused' (which Instagram briefly displays right after a paused ArrowRight
+    transition before auto-playing ~120ms later), re-checks after recheck_s and pauses
+    again if playback started.
+    """
+    initial_state = read_story_playback_state(page)
+    if initial_state == "unknown":
+        deadline = time.monotonic() + controls_wait_s
+        while initial_state == "unknown" and time.monotonic() < deadline:
+            if classify_url(getattr(page, "url", "")) != "story":
+                return False
+            time.sleep(poll_s)
+            initial_state = read_story_playback_state(page)
+
+    if initial_state == "paused":
+        if recheck_s > 0:
+            time.sleep(recheck_s)
+        if classify_url(getattr(page, "url", "")) != "story":
+            return False
+        if read_story_playback_state(page) != "paused":
+            return pause_story(page)
         return True
+
+    return pause_story(page)
+
+
+def resume_story(page: Any) -> bool:
+    """Resume the current story idempotently via Play button (fallback: Space).
+
+    Verifies the Pause button is not already shown (playing) before every click or
+    Space fallback so a playing story is never accidentally toggled back to paused.
+    """
+    state = read_story_playback_state(page)
+    if state == "playing":
+        return True
+    if state != "paused":
+        return False
     if _click_visible_svg_control(page, "Play") and _wait_for_playback_state(
         page, "playing"
     ):
         return True
-    press_space(page)
-    if _wait_for_playback_state(page, "playing"):
+    if read_story_playback_state(page) == "playing":
         return True
     if _click_visible_svg_control_js(page, "Play") and _wait_for_playback_state(
         page, "playing"
     ):
+        return True
+    if read_story_playback_state(page) != "paused":
+        return read_story_playback_state(page) == "playing"
+    press_space(page)
+    if _wait_for_playback_state(page, "playing"):
         return True
     return read_story_playback_state(page) == "playing"
 
@@ -1013,12 +1138,23 @@ def wait_for_story_advance(
     prev_fingerprint: tuple[str, str],
     return_url_norm: str | None,
     timeout_s: float,
-    poll_s: float = 0.35,
+    poll_s: float = 0.05,
+    fingerprint_poll_s: float = 0.35,
 ) -> tuple[str, str]:
-    """Wait until the story advances ('next'), exits the viewer ('exited'), or times out ('timeout')."""
+    """Wait until the story advances ('next'), exits the viewer ('exited'), or times out ('timeout').
+
+    Polls page.url rapidly (poll_s) so URL transitions are detected quickly for short
+    stories, while throttling DOM fingerprint checks to fingerprint_poll_s when the URL
+    has not changed.
+    """
     current_norm = normalize_url(current_url)
     deadline = time.monotonic() + timeout_s
+    fp_interval = max(poll_s, fingerprint_poll_s) if poll_s >= 0.05 else poll_s
+    next_fp_check = 0.0
     while time.monotonic() < deadline:
+        if getattr(page, "is_closed", lambda: False)():
+            raise RuntimeError("Chrome story tab was closed.")
+        now = time.monotonic()
         now_url = page.url
         now_norm = normalize_url(now_url)
         if classify_url(now_url) != "story" or (
@@ -1027,24 +1163,78 @@ def wait_for_story_advance(
             return "exited", now_url
         if now_norm != current_norm:
             return "next", now_url
-        now_fp = read_story_fingerprint(page)
-        if story_fingerprint_changed(prev_fingerprint, now_fp):
-            return "next", now_url
+        if now >= next_fp_check:
+            now_fp = read_story_fingerprint(page)
+            if story_fingerprint_changed(prev_fingerprint, now_fp):
+                return "next", now_url
+            next_fp_check = now + fp_interval
         time.sleep(poll_s)
     return "timeout", page.url
+
+
+def wait_for_story_advance_with_recovery(
+    page: Any,
+    current_url: str,
+    prev_fingerprint: tuple[str, str],
+    return_url_norm: str | None,
+    *,
+    stuck_timeout_s: float,
+    recovery_wait_s: float = STUCK_RECOVERY_WAIT_SECONDS,
+) -> tuple[str, str, bool]:
+    """Wait for story advance; on timeout, signal Next/ArrowRight and wait recovery_wait_s.
+
+    Returns (outcome, next_url, recovered_via_next).
+    """
+    outcome, next_url = wait_for_story_advance(
+        page,
+        current_url,
+        prev_fingerprint,
+        return_url_norm,
+        timeout_s=stuck_timeout_s,
+    )
+    if outcome != "timeout":
+        return outcome, next_url, False
+
+    log.warning(
+        "Story did not advance after %ds on %s; pressing Next/ArrowRight and waiting %.0fs.",
+        int(stuck_timeout_s),
+        current_url,
+        recovery_wait_s,
+    )
+    advance_to_next_story(page)
+    outcome, next_url = wait_for_story_advance(
+        page,
+        current_url,
+        prev_fingerprint,
+        return_url_norm,
+        timeout_s=recovery_wait_s,
+    )
+    if outcome != "timeout":
+        log.info("Story advanced after Next/ArrowRight (%s -> %s).", outcome, next_url)
+        return outcome, next_url, True
+    return "timeout", next_url, False
 
 
 def wait_for_download_complete(
     page: Any,
     prev_toast_text: str,
     timeout_s: float,
-    poll_s: float = 0.4,
+    poll_s: float = 0.25,
+    *,
+    keep_paused: bool = False,
 ) -> tuple[ToastState | None, int | None]:
-    """Wait until a new final Media Downloader toast appears (date_set, warning, or error)."""
+    """Wait until a new final Media Downloader toast appears (date_set, warning, or error).
+
+    When keep_paused is True, checks the Play/Pause control on each poll tick:
+    if Pause is shown ('playing'), pauses it again; if Play is shown ('paused'),
+    leaves it untouched.
+    """
     deadline = time.monotonic() + timeout_s
     saw_progress = False
     progress_expected: int | None = None
     while time.monotonic() < deadline:
+        if getattr(page, "is_closed", lambda: False)():
+            raise RuntimeError("Chrome story tab was closed.")
         toast = read_toast(page)
         if toast:
             if toast.kind == "progress":
@@ -1056,6 +1246,13 @@ def wait_for_download_complete(
                 saw_progress or toast.text != prev_toast_text
             ):
                 return toast, progress_expected
+        if (
+            keep_paused
+            and classify_url(getattr(page, "url", "")) == "story"
+            and read_story_playback_state(page) == "playing"
+        ):
+            log.debug("Story started playing while waiting for download; pausing again")
+            pause_story(page)
         time.sleep(poll_s)
     return None, progress_expected
 
@@ -1082,7 +1279,7 @@ def wait_for_url_change(
     page: Any,
     current_url: str,
     timeout_s: float,
-    poll_s: float = 0.5,
+    poll_s: float = 0.05,
 ) -> str | None:
     """Wait until page.url differs from current_url. Returns the new URL or None on timeout."""
     deadline = time.monotonic() + timeout_s
@@ -1440,6 +1637,27 @@ def run_automation(args: argparse.Namespace) -> int:
                     notify(summary)
                     return 1 if (errors or has_mismatch) else 0
 
+                paused = False
+                paused_at: float | None = None
+                if not args.dry_run:
+                    # 1. Pause playback immediately upon entering a story URL so short
+                    #    stories (<= 2s) do not auto-advance while header/ad sync runs.
+                    paused = pause_story_on_entry(page)
+                    paused_at = time.monotonic()
+                    if paused:
+                        log.info(
+                            "Paused story immediately; checking slide before downloading"
+                        )
+                    else:
+                        log.warning(
+                            "Could not confirm story paused; waiting %.0fs before downloading",
+                            PRE_DOWNLOAD_SETTLE_SECONDS,
+                        )
+                    if classify_url(page.url) != "story" or normalize_url(
+                        page.url
+                    ) != normalize_url(current_url):
+                        continue
+
                 if is_story_ad(page):
                     if classify_url(page.url) != "story" or normalize_url(
                         page.url
@@ -1448,25 +1666,20 @@ def run_automation(args: argparse.Namespace) -> int:
                     advance_past_ad(page, current_url, return_url_norm)
                     continue
 
-                paused = False
                 if not args.dry_run:
-                    # 1. Pause playback first and wait briefly so the slide media,
-                    #    <time>, and download button settle before clicking download.
-                    paused = pause_story(page)
-                    if paused:
-                        log.info(
-                            "Paused story; waiting %.0fs before downloading",
-                            PRE_DOWNLOAD_SETTLE_SECONDS,
-                        )
-                    else:
-                        log.warning(
-                            "Could not confirm story paused; waiting %.0fs before downloading",
-                            PRE_DOWNLOAD_SETTLE_SECONDS,
-                        )
-                    time.sleep(PRE_DOWNLOAD_SETTLE_SECONDS)
-                    if classify_url(page.url) != "story":
+                    remaining_settle = (
+                        PRE_DOWNLOAD_SETTLE_SECONDS - (time.monotonic() - paused_at)
+                        if paused_at is not None
+                        else PRE_DOWNLOAD_SETTLE_SECONDS
+                    )
+                    if not settle_while_paused(page, current_url, remaining_settle):
                         continue
                     if is_story_ad(page):
+                        if classify_url(page.url) != "story" or normalize_url(
+                            page.url
+                        ) != normalize_url(current_url):
+                            continue
+                        advance_past_ad(page, current_url, return_url_norm)
                         continue
 
                 btn = page.locator(STORY_BTN_SELECTOR).first
@@ -1535,9 +1748,13 @@ def run_automation(args: argparse.Namespace) -> int:
                     btn.click()
                     log.info("Clicked download; waiting for completion toast")
 
-                    # 3. Wait for toast confirming save + date set (or warning/error)
+                    # 3. Wait for toast confirming save + date set (or warning/error),
+                    #    keeping playback paused if Instagram resumes while downloading.
                     toast, progress_expected = wait_for_download_complete(
-                        page, prev_text, timeout_s=args.stuck_timeout
+                        page,
+                        prev_text,
+                        timeout_s=args.stuck_timeout,
+                        keep_paused=True,
                     )
                     if toast is None:
                         msg = (
@@ -1622,20 +1839,23 @@ def run_automation(args: argparse.Namespace) -> int:
                             "Could not confirm story resumed; waiting for next story"
                         )
 
-                # 5. Wait for story to advance (URL or slide fingerprint) or exit viewer
-                outcome, _next_url = wait_for_story_advance(
+                # 5. Wait for story to advance (URL or slide fingerprint) or exit viewer.
+                #    If stuck_timeout elapses (e.g. stories longer than 5 minutes or a stalled
+                #    player), press Next/ArrowRight and wait 3s before declaring stuck.
+                outcome, _next_url, _recovered = wait_for_story_advance_with_recovery(
                     page,
                     current_url,
                     slide_fp,
                     return_url_norm,
-                    timeout_s=args.stuck_timeout,
+                    stuck_timeout_s=args.stuck_timeout,
                 )
                 if outcome == "timeout":
                     page_err = read_page_error(page)
                     detail = f" ({page_err})" if page_err else ""
                     msg = (
                         f"⚠️ Instagram story did not advance for {int(args.stuck_timeout)}s "
-                        f"(stuck on {current_url}{detail}). Please check manually."
+                        f"and stayed stuck after Next/ArrowRight ({int(STUCK_RECOVERY_WAIT_SECONDS)}s) "
+                        f"on {current_url}{detail}. Please check manually."
                     )
                     flush_summary("error", note=msg)
                     log.error(msg)

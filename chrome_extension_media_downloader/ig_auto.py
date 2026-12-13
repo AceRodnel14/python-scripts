@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import os
 import re
 import shutil
@@ -511,24 +510,19 @@ def inspect_checkpoint(
         extract_saved_key_for_checkpoint(url) if action_key == "posts" else None
     )
     if saved_target is not None:
-        safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", saved_target[0].lower())
-        safe_saved = re.sub(r"[^a-zA-Z0-9._-]", "_", saved_target[1].lower())
-        cp_path = state_dir / f"saved_{safe_user}_{safe_saved}.json"
+        cp_path = profile_scan.ig_checkpoint_path(
+            state_dir, saved_target[0], saved_key=saved_target[1]
+        )
+        legacy_paths = profile_scan.ig_legacy_checkpoint_paths(
+            state_dir, saved_target[0], saved_key=saved_target[1]
+        )
     else:
         username = extract_username_for_checkpoint(url)
         if not username:
             return None
-        safe_user = re.sub(r"[^a-zA-Z0-9._-]", "_", username.lower())
-        cp_path = state_dir / f"{action_key}_{safe_user}.json"
-    if not cp_path.is_file():
-        return None
-    try:
-        data = json.loads(cp_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict) or not isinstance(data.get("completed_codes"), list):
-        return None
-    return profile_scan.repair_legacy_checkpoint(data)
+        cp_path = profile_scan.ig_checkpoint_path(state_dir, username)
+        legacy_paths = profile_scan.ig_legacy_checkpoint_paths(state_dir, username)
+    return profile_scan.load_ig_checkpoint(cp_path, legacy_paths=legacy_paths)
 
 
 def build_child_command(

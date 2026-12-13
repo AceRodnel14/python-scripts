@@ -426,14 +426,18 @@ class TwitterAutoApp(App[int]):
 
         fresh = self.query_one("#fresh-cb", Checkbox).value
         info = self.query_one("#checkpoint-info", Static)
+        legacy_paths: tuple[Path, ...] = ()
         if is_history:
             path = twitter_posts_auto.history_checkpoint_path()
         elif search_query is not None:
             path = twitter_posts_auto.search_checkpoint_path(search_query)
         else:
             path = twitter_posts_auto.checkpoint_path(handle or "")
+            legacy_paths = (twitter_posts_auto.legacy_checkpoint_path(handle or ""),)
         try:
-            checkpoint = twitter_posts_auto.read_checkpoint(path)
+            checkpoint = twitter_posts_auto.read_checkpoint(
+                path, legacy_paths=legacy_paths
+            )
         except (OSError, RuntimeError):
             info.update(
                 "Saved progress could not be read. Select Start fresh to back it up and start over."
