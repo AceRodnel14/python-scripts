@@ -972,12 +972,80 @@ class DownloadResult:
     text: str
 
 
+CLICK_READY_PROBE_JS = """button => {
+    const parent = button.parentElement;
+    if (!parent || !button.isConnected) return false;
+    const probe = document.createElement('span');
+    probe.style.display = 'none';
+    parent.append(probe);
+    let reached = false;
+    probe.addEventListener('click', event => {
+        reached = true;
+        event.stopPropagation();
+    });
+    try {
+        probe.click();
+    } finally {
+        probe.remove();
+    }
+    return reached;
+}"""
+
+CLICK_BUTTON_JS = """button => {
+    if (!button.isConnected) return false;
+    let reached = false;
+    const onClick = () => { reached = true; };
+    button.addEventListener('click', onClick, { once: true });
+    try {
+        button.click();
+    } finally {
+        button.removeEventListener('click', onClick);
+    }
+    return reached;
+}"""
+
+
+def _wait_and_click_download_button(
+    page: Page, button: Locator, before_seq: int, timeout: float
+) -> None:
+    """Wait until X's React hydration capture gate stops swallowing clicks, then click."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                "X blocked clicks on the Media Downloader button before the timeout."
+            )
+        try:
+            button.wait_for(state="visible", timeout=remaining * 1000)
+            # X's React selective hydration registers a document-level capture click
+            # listener that calls stopPropagation() on clicks inside dehydrated
+            # Suspense boundaries. Probe a harmless sibling element first so we
+            # never drop or duplicate the extension button click.
+            if button.evaluate(CLICK_READY_PROBE_JS, timeout=remaining * 1000):
+                # The X viewer backdrop can intercept pointer input to the extension button.
+                if button.evaluate(CLICK_BUTTON_JS, timeout=remaining * 1000):
+                    return
+                if media_downloader.read_toast(page).seq > before_seq:
+                    return
+        except PlaywrightError:
+            if page.is_closed():
+                raise
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                "X blocked clicks on the Media Downloader button before the timeout."
+            )
+        page.wait_for_timeout(min(150, remaining * 1000))
+
+
 def click_download(page: Page, button: Locator, timeout: float) -> DownloadResult:
     button.wait_for(state="visible", timeout=timeout * 1000)
     media_downloader.install_toast_observer(page)
     before = media_downloader.read_toast(page).seq
-    # The X viewer backdrop can intercept pointer input to the extension button.
-    button.evaluate("button => button.click()", timeout=timeout * 1000)
+    _wait_and_click_download_button(page, button, before, timeout)
     toast, expected = media_downloader.wait_for_download_toast(page, before, timeout)
     if toast is None:
         raise UnconfirmedDownload(

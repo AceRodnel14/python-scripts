@@ -1924,3 +1924,167 @@ def test_twitter_auto_loads_and_persists_pacing_to_env_on_start(
         delay_min=2,
         delay_max=8,
     )
+
+
+def test_click_download_waits_for_hydration_probe_and_confirms_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    events: list[str] = []
+    probe_results = iter([False, False, True, True])
+    click_results = iter([False, True])
+
+    class FakePage:
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_timeout(self, ms: float) -> None:
+            events.append(f"wait:{int(ms)}")
+
+    class FakeButton:
+        def wait_for(self, *, state: str, timeout: float) -> None:
+            assert state == "visible"
+            assert timeout > 0
+
+        def evaluate(self, script: str, *, timeout: float) -> bool:
+            assert timeout > 0
+            if script == twitter_posts_auto.CLICK_READY_PROBE_JS:
+                result = next(probe_results)
+                events.append(f"probe:{result}")
+                return result
+            if script == twitter_posts_auto.CLICK_BUTTON_JS:
+                result = next(click_results)
+                events.append(f"click:{result}")
+                return result
+            raise AssertionError(f"Unexpected evaluate script: {script}")
+
+    toast = twitter_posts_auto.media_downloader.ToastState(
+        "date_set", "Saved x.com/test.jpg. Date set.", "", 2
+    )
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader,
+        "install_toast_observer",
+        lambda _page: events.append("install_observer"),
+    )
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader,
+        "read_toast",
+        lambda _page: twitter_posts_auto.media_downloader.ToastState(
+            "unknown", "", "", 1
+        ),
+    )
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader,
+        "wait_for_download_toast",
+        lambda _page, before, timeout: (toast, 1),
+    )
+
+    result = twitter_posts_auto.click_download(FakePage(), FakeButton(), timeout=5.0)
+    assert result == twitter_posts_auto.DownloadResult(
+        1, 1, "Saved x.com/test.jpg. Date set."
+    )
+    assert events == [
+        "install_observer",
+        "probe:False",
+        "wait:150",
+        "probe:False",
+        "wait:150",
+        "probe:True",
+        "click:False",
+        "wait:150",
+        "probe:True",
+        "click:True",
+    ]
+
+
+def test_click_download_stops_retrying_if_toast_already_advanced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    clicks = 0
+    toast_seq = 1
+
+    class FakePage:
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_timeout(self, _ms: float) -> None:
+            raise AssertionError("Should not retry once toast sequence advanced")
+
+    class FakeButton:
+        def wait_for(self, *, state: str, timeout: float) -> None:
+            return None
+
+        def evaluate(self, script: str, *, timeout: float) -> bool:
+            nonlocal clicks, toast_seq
+            if script == twitter_posts_auto.CLICK_READY_PROBE_JS:
+                return True
+            clicks += 1
+            toast_seq = 2
+            return False
+
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader, "install_toast_observer", lambda _p: None
+    )
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader,
+        "read_toast",
+        lambda _p: twitter_posts_auto.media_downloader.ToastState(
+            "progress", "Downloading...", "", toast_seq
+        ),
+    )
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader,
+        "wait_for_download_toast",
+        lambda _p, _b, _t: (
+            twitter_posts_auto.media_downloader.ToastState(
+                "date_set", "Saved x.com/test.jpg. Date set.", "", 3
+            ),
+            1,
+        ),
+    )
+
+    result = twitter_posts_auto.click_download(FakePage(), FakeButton(), timeout=5.0)
+    assert clicks == 1
+    assert result.saved == 1
+
+
+def test_click_download_raises_runtime_error_when_clicks_stay_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    now = [100.0]
+    monkeypatch.setattr(twitter_posts_auto.time, "monotonic", lambda: now[0])
+
+    class FakePage:
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_timeout(self, ms: float) -> None:
+            now[0] += ms / 1000.0
+
+    class FakeButton:
+        def wait_for(self, *, state: str, timeout: float) -> None:
+            return None
+
+        def evaluate(self, script: str, *, timeout: float) -> bool:
+            assert script == twitter_posts_auto.CLICK_READY_PROBE_JS
+            return False
+
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader, "install_toast_observer", lambda _p: None
+    )
+    monkeypatch.setattr(
+        twitter_posts_auto.media_downloader,
+        "read_toast",
+        lambda _p: twitter_posts_auto.media_downloader.ToastState("unknown", "", "", 0),
+    )
+
+    with pytest.raises(RuntimeError, match="blocked clicks"):
+        twitter_posts_auto.click_download(FakePage(), FakeButton(), timeout=0.3)
