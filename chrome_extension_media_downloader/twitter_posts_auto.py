@@ -144,14 +144,49 @@ TIMELINE_MEDIA = r"""(articles, mediaSelector) => articles.map(article => {
     const id = (reply && new URL(reply.href).searchParams.get('in_reply_to')) ||
         postId(timestamp) || postId(analytics) || postId(canonical);
     const inPreview = node => node.closest('[data-testid="quoteTweet"], [data-testid="card.wrapper"]');
-    const media = [...article.querySelectorAll(mediaSelector)].filter(link =>
+    const mediaLinks = [...article.querySelectorAll(mediaSelector)].filter(link =>
         postId(link) === id && !inPreview(link)
     );
-    const mainVideo = [...article.querySelectorAll('video, [data-testid="videoPlayer"]')]
-        .some(video => !inPreview(video));
-    const postLink = media[0] || (mainVideo && postId(canonical) === id && canonical);
+    const mediaLinkSet = new Set(mediaLinks);
+    const videoNodes = [...article.querySelectorAll('video, [data-testid="videoPlayer"]')]
+        .filter(video =>
+            !inPreview(video) &&
+            !video.parentElement?.closest('[data-testid="videoPlayer"]') &&
+            ![...mediaLinkSet].some(link => link.contains(video) || video.contains(link))
+        );
+    const mainVideo = videoNodes.length > 0;
+    const baseSource = mediaLinks[0] || timestamp || analytics || canonical;
+    const baseMatch = baseSource?.pathname.match(/^(\/[^/]+\/status\/[0-9]+)(?:\/|$)/);
+    const baseUrl = baseMatch && baseMatch[1].endsWith('/' + id)
+        ? `${location.origin}${baseMatch[1]}`
+        : null;
+    const postLink = mediaLinks[0] ||
+        (mainVideo && postId(canonical) === id && canonical) ||
+        (mainVideo && baseUrl ? { pathname: baseMatch[1], href: baseUrl } : null);
     if (!postLink) return [id, [], null, null, []];
-    const kinds = new Set(media.map(link => link.pathname.includes('/video/') ? 'video' : 'photo'));
+    const mediaNodes = [...article.querySelectorAll(`${mediaSelector}, video, [data-testid="videoPlayer"]`)]
+        .filter(node => mediaLinkSet.has(node) || videoNodes.includes(node));
+    const usedSlots = new Set();
+    for (const link of mediaLinks) {
+        const slot = link.pathname.match(/\/(?:photo|video)\/([1-9][0-9]*)\/?$/);
+        if (slot) usedSlots.add(Number(slot[1]));
+    }
+    const resolvedLinks = [];
+    let nextSlot = 1;
+    for (const node of mediaNodes) {
+        if (mediaLinkSet.has(node)) {
+            resolvedLinks.push(node.href);
+        } else if (baseUrl) {
+            while (usedSlots.has(nextSlot)) nextSlot++;
+            usedSlots.add(nextSlot);
+            resolvedLinks.push(`${baseUrl}/video/${nextSlot}`);
+            nextSlot++;
+        }
+    }
+    const kinds = new Set(resolvedLinks.map(href => {
+        try { return new URL(href).pathname.includes('/video/') ? 'video' : 'photo'; }
+        catch { return 'photo'; }
+    }));
     if (mainVideo) kinds.add('video');
 
     const authorPath = postLink.pathname.split('/status/')[0].toLowerCase();
@@ -174,7 +209,7 @@ TIMELINE_MEDIA = r"""(articles, mediaSelector) => articles.map(article => {
     const repost = social && isRepostLabel(social) ? social :
         labels.find(node => beforeAuthor(node) && isRepostLabel(node));
     const reposter = repost && (repost.closest('a[href]') || repost.querySelector('a[href]'));
-    return [id, media.map(link => link.href), repost ? (reposter?.href || '') : null, postLink.href, [...kinds]];
+    return [id, resolvedLinks, repost ? (reposter?.href || '') : null, postLink.href, [...kinds]];
 })"""
 
 CONVERSATION_CELLS = r"""(mediaSelector) => {
@@ -247,12 +282,41 @@ CONVERSATION_CELLS = r"""(mediaSelector) => {
             .find(link => link && postId(link) === id && postAuthor(link));
         const author = postAuthor(statusLink);
         const inPreview = node => node.closest('[data-testid="quoteTweet"], [data-testid="card.wrapper"]');
-        const media = [...article.querySelectorAll(mediaSelector)].filter(link =>
+        const mediaLinks = [...article.querySelectorAll(mediaSelector)].filter(link =>
             postId(link) === id && !inPreview(link)
         );
-        const mainVideo = [...article.querySelectorAll('video, [data-testid="videoPlayer"]')]
-            .some(video => !inPreview(video));
-        const kinds = new Set(media.map(link => link.pathname.includes('/video/') ? 'video' : 'photo'));
+        const mediaLinkSet = new Set(mediaLinks);
+        const videoNodes = [...article.querySelectorAll('video, [data-testid="videoPlayer"]')]
+            .filter(video =>
+                !inPreview(video) &&
+                !video.parentElement?.closest('[data-testid="videoPlayer"]') &&
+                ![...mediaLinkSet].some(link => link.contains(video) || video.contains(link))
+            );
+        const mainVideo = videoNodes.length > 0;
+        const baseUrl = author && id ? `${location.origin}/${author}/status/${id}` : null;
+        const mediaNodes = [...article.querySelectorAll(`${mediaSelector}, video, [data-testid="videoPlayer"]`)]
+            .filter(node => mediaLinkSet.has(node) || videoNodes.includes(node));
+        const usedSlots = new Set();
+        for (const link of mediaLinks) {
+            const slot = link.pathname.match(/\/(?:photo|video)\/([1-9][0-9]*)\/?$/);
+            if (slot) usedSlots.add(Number(slot[1]));
+        }
+        const resolvedLinks = [];
+        let nextSlot = 1;
+        for (const node of mediaNodes) {
+            if (mediaLinkSet.has(node)) {
+                resolvedLinks.push(node.href);
+            } else if (baseUrl) {
+                while (usedSlots.has(nextSlot)) nextSlot++;
+                usedSlots.add(nextSlot);
+                resolvedLinks.push(`${baseUrl}/video/${nextSlot}`);
+                nextSlot++;
+            }
+        }
+        const kinds = new Set(resolvedLinks.map(href => {
+            try { return new URL(href).pathname.includes('/video/') ? 'video' : 'photo'; }
+            catch { return 'photo'; }
+        }));
         if (mainVideo) kinds.add('video');
         const isMain = article.matches('article[tabindex="-1"]') || Boolean(article.closest('[tabindex="-1"]'));
         items.push({
@@ -260,7 +324,7 @@ CONVERSATION_CELLS = r"""(mediaSelector) => {
             id,
             author,
             isMain,
-            media: media.map(link => link.href),
+            media: resolvedLinks,
             kinds: [...kinds],
             connectsBelow: hasConnector(article, 'below'),
             connectsAbove: hasConnector(article, 'above'),
@@ -1519,9 +1583,9 @@ def download_post(
     )
     remaining = None if args.limit is None else args.limit - progress.saved
     all_types_selected = kind is None or (
-        exact is not None and all(item.kind == kind for item in exact)
+        complete_catalog and all(item.kind == kind for item in items)
     )
-    fits = remaining is None or (exact is not None and len(exact) <= remaining)
+    fits = remaining is None or (complete_catalog and len(items) <= remaining)
     if (
         items
         and only is None
@@ -1537,7 +1601,8 @@ def download_post(
             return
         remember_size(result.total)
         if (
-            result.total >= expected
+            result.total > 0
+            and result.total >= expected
             and result.saved == result.total
             and (exact is None or len(exact) == result.total)
         ):
@@ -1549,13 +1614,18 @@ def download_post(
             complete_catalog = has_complete_catalog(
                 items, exact, kinds, from_permalink=True
             )
-            if not result.total and kind is None and items:
+            all_types_selected = kind is None or (
+                complete_catalog and all(item.kind == kind for item in items)
+            )
+            fits = remaining is None or (complete_catalog and len(items) <= remaining)
+            if result.saved == 0 and all_types_selected and fits and items:
                 result = attempt(button, notify_failure=False)
                 if result is None:
                     return
                 remember_size(result.total)
                 if (
-                    result.total >= expected
+                    result.total > 0
+                    and result.total >= expected
                     and result.saved == result.total
                     and (exact is None or len(exact) == result.total)
                 ):

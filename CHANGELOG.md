@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.17.4 - 2026-12-14
+- Fixed X multi-media and carousel downloads to detect all photos and videos in a post, download from the post itself instead of opening individual media viewer pages, and allow extra time for multi-file downloads to finish.
+
 ## 0.17.3 - 2026-12-13
 - Improved X media grid downloads to save tiles directly in visual order without opening extra tabs when unnecessary, and fixed the saved post counter. (MR !25)
 

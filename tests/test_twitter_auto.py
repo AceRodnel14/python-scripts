@@ -793,6 +793,8 @@ def test_x_media_photos_confirm_complete_without_react_props(
 
     def click_download(_page, _button, _timeout):
         saved_urls.append(page.url)
+        if page.url == multi:
+            return worker.DownloadResult(3, 3, "Saved 3 of 3 files. Dates set on 3.")
         return worker.DownloadResult(1, 1, "Saved file. Date set.")
 
     monkeypatch.setattr(worker, "open_target", open_target)
@@ -827,10 +829,8 @@ def test_x_media_photos_confirm_complete_without_react_props(
         == 0
     )
     assert saved_urls == [
-        f"{single}/photo/1",
-        f"{multi}/photo/1",
-        f"{multi}/photo/2",
-        f"{multi}/photo/3",
+        single,
+        multi,
         f"{mixed}/photo/1",
     ]
     assert progress.saved == 5
@@ -2191,3 +2191,258 @@ def test_search_media_tile_downloads_directly_on_grid_without_detail_tab(
     assert checkpoint.is_complete("101", None)
     assert checkpoint.is_complete("102", None)
     assert "event.preventDefault();" in worker.CLICK_READY_PROBE_JS
+
+
+def test_x_multimedia_carousels_download_from_post_button_without_react_props(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    worker = twitter_posts_auto
+    profile = "https://x.com/cupidbbl"
+    multi_video = f"{profile}/status/201"
+    mixed_post = f"{profile}/status/202"
+    carousel = f"{profile}/status/203"
+    rows_by_url = {
+        multi_video: [
+            [
+                "201",
+                [f"{multi_video}/video/1", f"{multi_video}/video/2"],
+                None,
+                multi_video,
+                ["video"],
+            ]
+        ],
+        mixed_post: [
+            [
+                "202",
+                [f"{mixed_post}/video/1", f"{mixed_post}/photo/2"],
+                None,
+                f"{mixed_post}/photo/2",
+                ["video", "photo"],
+            ]
+        ],
+        carousel: [
+            [
+                "203",
+                [f"{carousel}/photo/{i}" for i in range(1, 6)],
+                None,
+                f"{carousel}/photo/1",
+                ["photo"],
+            ]
+        ],
+    }
+
+    page = MagicMock(url="about:blank")
+    post_button = MagicMock(name="post_button")
+    post_button.is_visible.return_value = True
+    article = MagicMock()
+    article.locator.return_value.first = post_button
+    article.evaluate_all.side_effect = lambda *_args: rows_by_url[page.url]
+
+    opened: list[str] = []
+    clicked: list[tuple[str, object]] = []
+
+    def open_target(_page, url, *_args):
+        opened.append(url)
+        page.url = url
+
+    counts = {multi_video: 2, mixed_post: 2, carousel: 5}
+
+    def click_download(_page, button, _timeout):
+        clicked.append((page.url, button))
+        n = counts[page.url]
+        return worker.DownloadResult(n, n, f"Saved {n} of {n} files. Dates set on {n}.")
+
+    monkeypatch.setattr(worker, "open_target", open_target)
+    monkeypatch.setattr(worker, "post_article", MagicMock(return_value=article))
+    monkeypatch.setattr(worker, "resolved_attachments", MagicMock(return_value=None))
+    monkeypatch.setattr(worker, "click_download", click_download)
+
+    args = Namespace(
+        pacing=worker.DownloadPacing(5, 0, 0, 0, 0),
+        timeout=5,
+        login_timeout=5,
+        limit=10,
+        max_posts=None,
+        setup_only=False,
+        webhook_url=None,
+    )
+    checkpoint = worker.Checkpoint(tmp_path / "state.json", {})
+    progress = worker.RunProgress(profile, tmp_path / "summary.txt")
+    targets = [
+        worker.PostTarget(
+            multi_video,
+            (f"{multi_video}/video/1",),
+            kind="video",
+            kinds=("video",),
+            tile=f"{multi_video}/video/1",
+        ),
+        worker.PostTarget(
+            mixed_post,
+            (f"{mixed_post}/video/1",),
+            kind=None,
+            kinds=("video",),
+            tile=f"{mixed_post}/video/1",
+        ),
+        worker.PostTarget(
+            carousel,
+            (f"{carousel}/photo/1",),
+            kind="photo",
+            kinds=("photo",),
+            tile=f"{carousel}/photo/1",
+        ),
+    ]
+
+    assert (
+        worker.download_posts(
+            page,
+            iter(targets),
+            args,
+            lambda: False,
+            checkpoint=checkpoint,
+            progress=progress,
+        )
+        == 0
+    )
+    assert opened == [multi_video, mixed_post, carousel]
+    assert clicked == [
+        (multi_video, post_button),
+        (mixed_post, post_button),
+        (carousel, post_button),
+    ]
+    assert progress.saved_posts == 3
+    assert progress.saved == 9
+    assert progress.failures == 0
+    assert checkpoint.is_complete("201", None)
+    assert checkpoint.is_complete("202", None)
+    assert checkpoint.is_complete("203", None)
+
+
+def test_x_grid_tile_zero_saved_retries_actual_post_button_instead_of_viewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "playwright.sync_api", SimpleNamespace(Error=RuntimeError)
+    )
+    worker = twitter_posts_auto
+    post = "https://x.com/cupidbbl/status/301"
+    tile = f"{post}/video/1"
+
+    listing = MagicMock(url="https://x.com/search?q=from%3Acupidbbl&f=media")
+    detail = MagicMock(url="about:blank")
+    tile_btn = MagicMock(name="tile_btn")
+    tile_btn.is_visible.return_value = True
+    tile_anchor = MagicMock()
+    tile_anchor.locator.return_value = tile_btn
+
+    post_btn = MagicMock(name="post_btn")
+    post_btn.is_visible.return_value = True
+    article = MagicMock()
+    article.locator.return_value.first = post_btn
+    article.evaluate_all.return_value = [
+        ["301", [f"{post}/video/1", f"{post}/video/2"], None, post, ["video"]]
+    ]
+
+    opened: list[str] = []
+    clicks: list[object] = []
+
+    def open_target(target_page, url, *_args):
+        opened.append(url)
+        target_page.url = url
+
+    def click_download(_page, button, _timeout):
+        clicks.append(button)
+        if button is tile_btn:
+            return worker.DownloadResult(0, 2, "Only 0 of 2 files saved.")
+        return worker.DownloadResult(2, 2, "Saved 2 of 2 files. Dates set on 2.")
+
+    monkeypatch.setattr(worker, "tile_link", lambda _p, _t: tile_anchor)
+    monkeypatch.setattr(worker, "open_target", open_target)
+    monkeypatch.setattr(worker, "post_article", MagicMock(return_value=article))
+    monkeypatch.setattr(worker, "resolved_attachments", MagicMock(return_value=None))
+    monkeypatch.setattr(worker, "click_download", click_download)
+
+    args = Namespace(
+        pacing=worker.DownloadPacing(5, 0, 0, 0, 0),
+        timeout=5,
+        login_timeout=5,
+        limit=None,
+        max_posts=None,
+        setup_only=False,
+        webhook_url=None,
+    )
+    checkpoint = worker.Checkpoint(tmp_path / "state.json", {})
+    progress = worker.RunProgress(listing.url, tmp_path / "summary.txt")
+    target = worker.PostTarget(post, (tile,), kind=None, kinds=("video",), tile=tile)
+
+    assert (
+        worker.download_posts(
+            listing,
+            iter([target]),
+            args,
+            lambda: False,
+            checkpoint=checkpoint,
+            progress=progress,
+            detail_tab=lambda: detail,
+        )
+        == 0
+    )
+    assert opened == [post]
+    assert clicks == [tile_btn, post_btn]
+    assert checkpoint.is_complete("301", None)
+    assert progress.saved == 2
+    assert progress.saved_posts == 1
+    assert progress.failures == 0
+
+
+def test_wait_for_download_toast_extends_deadline_for_multi_file_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    md = twitter_posts_auto.media_downloader
+    now = 100.0
+    reads = 0
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def fake_read_toast(_page: object) -> object:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return md.ToastState(
+                "progress",
+                "Downloading 5 files… The dates are set when they are done.",
+                "",
+                seq=2,
+            )
+        if now >= 70.0 + 100.0:
+            return md.ToastState(
+                "date_set",
+                "Saved 5 of 5 files. Dates set on 5.",
+                "rgb(0, 186, 124)",
+                seq=3,
+            )
+        return md.ToastState(
+            "progress",
+            "Downloading 5 files… The dates are set when they are done.",
+            "",
+            seq=2,
+        )
+
+    monkeypatch.setattr(md.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(md.time, "sleep", fake_sleep)
+    monkeypatch.setattr(md, "read_toast", fake_read_toast)
+
+    toast, expected = md.wait_for_download_toast(
+        object(), before_seq=1, timeout_s=45.0, poll_s=10.0
+    )
+    assert toast is not None
+    assert toast.kind == "date_set"
+    assert expected == 5
+    assert now == 170.0

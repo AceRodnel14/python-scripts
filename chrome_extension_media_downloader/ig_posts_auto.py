@@ -836,6 +836,10 @@ def click_tile_download(page: Any, tile: GridTile, timeout_s: float = 15.0) -> b
     return False
 
 
+MULTI_FILE_TOAST_EXTRA_SECONDS = 20.0
+MULTI_FILE_TOAST_MAX_SECONDS = 300.0
+
+
 def wait_for_download_toast(
     page: Any,
     before_seq: int,
@@ -843,7 +847,8 @@ def wait_for_download_toast(
     poll_s: float = 0.25,
 ) -> tuple[ToastState | None, int | None]:
     """Wait for a new terminal Media Downloader toast (date_set, warning, or error)."""
-    deadline = time.monotonic() + timeout_s
+    started = time.monotonic()
+    deadline = started + timeout_s
     progress_expected: int | None = None
     while time.monotonic() < deadline:
         state = read_toast(page)
@@ -852,6 +857,12 @@ def wait_for_download_toast(
                 parsed_expected = parse_progress_expected(state.text)
                 if parsed_expected is not None:
                     progress_expected = parsed_expected
+                    if parsed_expected > 1:
+                        extra = (parsed_expected - 1) * min(
+                            timeout_s, MULTI_FILE_TOAST_EXTRA_SECONDS
+                        )
+                        cap = max(timeout_s, MULTI_FILE_TOAST_MAX_SECONDS)
+                        deadline = max(deadline, started + min(timeout_s + extra, cap))
             elif state.kind in ("date_set", "warning", "error"):
                 return state, progress_expected
         time.sleep(poll_s)
